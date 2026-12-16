@@ -1,0 +1,15 @@
+{
+  "name": "Novak's House",
+  "short_name": "Novak's House",
+  "description": "Be the Change You Seek. Sign in to see your house, invoices and payments.",
+  "start_url": "./",
+  "scope": "./",
+  "display": "standalone",
+  "orientation": "portrait",
+  "background_color": "#2B2B2B",
+  "theme_color": "#2B2B2B",
+  "icons": [
+    { "src": "./novaks-house-icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "any" },
+    { "src": "./apple-touch-icon.png", "sizes": "180x180", "type": "image/png", "purpose": "any" }
+  ]
+}

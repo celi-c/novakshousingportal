@@ -1,0 +1,32 @@
+Novak House payment tracking 2027,
+"Same layout as 2026: one page per month, a block for each house, a line for each bed, a box for each Friday. The difference is that the sheet does the adding up.",
+,
+What to type in a Friday box,What the sheet does with it
+190,Paid $190 that week.
+"0, or leave it empty",Didn't pay. An empty box counts as a week owed once that Friday has passed.
+X  (or -),Not in the house that week. No rent is charged.
+Ahead,"This week was already paid in an earlier box. The week is charged, nothing new comes in."
+AA450,"Attack Addiction check. Counts $450 as money in, and covers this week's rent."
+AA,A later week covered by the same Attack Addiction check.
+Sch270  or  270 sch,Scholarship. Counts $270 as money in and lowers the balance by $270.
+150/40,"$150 paid plus a $40 credit. Lowers the balance by $190, counts $150 as money in."
+"190 check, 190 sq",A number with a word is read as that amount paid.
+A box that turns yellow,"The sheet can't read it, so it counted the week as not paid. Add the amount, or use one of the entries above."
+,
+The BALANCE column,"Works itself out: last month's balance, plus a week of rent for every week in the house, minus what was paid or covered. Red means they owe. A minus number is a credit. Don't type in it; the sheet will warn you if you try."
+Next month,"Every month is already set up. Names, rates and notes copy forward on their own, and so does each person's balance."
+Someone moves out,"Put X in the weeks after they left. On next month's page, type Open or the new person's name over theirs. On the Residents page, change their Status to Moved out and add the date. What they owed stays next to their name there."
+Someone moves in,"Use an Open line or the next empty line in that house. Type the name and rate, and put X in the weeks before they arrived. Add them on the Residents page too, spelled the same way, with the next number and their house."
+Someone changes houses,They start a fresh line in the new house. Type what they owed in the Last month box on that line.
+Rows,"Please don't add or delete rows. Each house has 12 lines, more than its beds, so there is room for move-ins."
+Dashboard page,"Who is behind on rent right now. One line per house (green = all paid up, red = someone behind), then a list of everyone who owes, biggest balance first. Rows shaded red are two or more weeks behind."
+Houses page,"Door codes, open beds, how many are behind, what is owed and what came in, house by house, for the month you pick."
+Monthly revenue page,"Resident payments, Attack Addiction, scholarships and back rent, month by month and house by house."
+Lists page,The words the sheet treats as outside money (scholarships). Add a word there if a new funder comes along.
+Residents page,"The master list: everyone who lives here or has lived here, each with a number. It replaces the blacklist and keeps its columns (Ban?, what they owed, when they left, why). Orange boxes in To check need a look."
+Back rent payments page,"When someone who moved out pays toward what they owe, add a line: date, pick their name, amount. Their Still owes on the Residents page goes down by itself."
+App payments page,"Filled in by the Novak House Manager app: one row for every payment recorded there, with the date, resident, house, amount, method, who received it and the invoice. Please don't type on that page or rename it. The app adds rows at the bottom and uses the Key column so the same payment is never added twice."
+,
+Before January 1,"January is filled in from the December page of the 2026 sheet as it stood on December 13, 2026: names, rates, notes and the From 2026 balances. It needs one more pass after the last Friday of December."
+Orange boxes in January,"From 2026 balances to check by hand. The 2026 sheet had no number there, or a formula that was still showing October's balance."
+December 2026 page,"This month, brought over from the 2026 sheet in the new layout so everyone can try it before January. Orange boxes have a note: either the starting balance needs a look, or BALANCE doesn't agree with the 2026 sheet and the note says why. January doesn't read from this page yet."

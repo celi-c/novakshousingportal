@@ -1,0 +1,8 @@
+{
+  "name": "Novak's House",
+  "description": "Be the Change You Seek. Sign in to see your house, invoices and payments.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}
