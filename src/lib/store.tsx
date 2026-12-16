@@ -25,6 +25,7 @@ import {
   type UidRoleDoc,
 } from './firebase';
 import {
+  formatInvoiceDueLabel,
   formatWeekRange,
   getFridaysInMonth,
   invoiceBalance,
@@ -252,7 +253,7 @@ interface StoreContextValue {
 
   // Former residents
   updateFormerResident: (id: number, patch: Partial<Pick<FormerResident, 'ban' | 'banReason' | 'needsReview' | 'notes' | 'removed'>>) => void;
-  addFormerPayment: (id: number, amountCents: number, method: string, note: string) => void;
+  addFormerPayment: (id: number, amountCents: number, method: string, note: string, paidDate?: string) => void;
 
   // Invoices
   createInvoice: (input: {
@@ -263,15 +264,18 @@ interface StoreContextValue {
     discounts: InvoiceDiscount[];
     pastDueCents: number;
     notes: string;
+    recordsOnly?: boolean;
+    initialPayment?: { amountCents: number; method: string; paidDate: string; note?: string } | null;
   }) => Invoice;
   signInvoice: (id: number, signedName: string, signatureData: string | null) => void;
-  addInvoicePayment: (id: number, input: { amountCents: number; method: string; note: string; proofDataUrl?: string | null; proofName?: string | null }) => void;
+  addInvoicePayment: (id: number, input: { amountCents: number; method: string; paidDate?: string; note: string; proofDataUrl?: string | null; proofName?: string | null }) => void;
   removeInvoicePayment: (invoiceId: number, paymentId: number) => void;
   setInvoiceStatus: (id: number, status: InvoiceStatus) => void;
+  setInvoiceRecordsOnly: (id: number, recordsOnly: boolean) => void;
   setInvoiceUnableNote: (id: number, note: string) => void;
   setInvoicePastDue: (id: number, pastDueCents: number) => void;
   createBackRentInvoice: (input: { formerEntryId: number; amountCents: number; dueDate: string; note: string }) => BackRentInvoice;
-  addBackRentPayment: (id: number, amountCents: number, method: string, note: string) => void;
+  addBackRentPayment: (id: number, amountCents: number, method: string, note: string, paidDate?: string) => void;
 
   // Ledger & Google Sheets Sync
   updateLedgerRow: (month: string, rowId: number, patch: Partial<LedgerRow>) => void;
@@ -1263,7 +1267,8 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
   );
 
   const addFormerPayment = useCallback(
-    (id: number, amountCents: number, method: string, note: string) => {
+    (id: number, amountCents: number, method: string, note: string, paidDate?: string) => {
+      const effectivePaidDate = paidDate?.trim() || todayIso();
       mutate((prev) => ({
         ...prev,
         nextId: prev.nextId + 1,
@@ -1275,7 +1280,10 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
             ...f,
             paidSinceCents: paidSince,
             stillOwesCents: still,
-            payments: [{ id: prev.nextId, amountCents, method, note, createdAt: new Date().toISOString() }, ...f.payments],
+            payments: [
+              { id: prev.nextId, amountCents, method, paidDate: effectivePaidDate, note, createdAt: new Date().toISOString() },
+              ...f.payments,
+            ],
           };
         }),
       }));
@@ -1292,19 +1300,40 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
       discounts: InvoiceDiscount[];
       pastDueCents: number;
       notes: string;
+      recordsOnly?: boolean;
+      initialPayment?: { amountCents: number; method: string; paidDate: string; note?: string } | null;
     }) => {
       const res = state.residents.find((r) => r.id === input.residentId)!;
       const id = state.nextId;
-      const year = todayIso().slice(0, 4);
+      const year = (input.dueDate || todayIso()).slice(0, 4);
       const seq = String(state.invoices.length + 47).padStart(3, '0');
       const discountTotal = input.discounts.reduce((s, d) => s + d.cents, 0);
       const subtotal = Math.max(0, input.weekStarts.length * input.rateCents - discountTotal);
       const amountCents = Math.max(0, subtotal + input.pastDueCents);
       const sortedWeeks = [...input.weekStarts].sort();
-      const periodLabel =
-        sortedWeeks.length === 1
-          ? formatWeekRange(sortedWeeks[0])
-          : `${formatWeekRange(sortedWeeks[0]).split(',')[0]} – ${formatWeekRange(sortedWeeks[sortedWeeks.length - 1])}`;
+      const periodLabel = formatInvoiceDueLabel(input.dueDate, sortedWeeks.length);
+      const initPay =
+        input.initialPayment && input.initialPayment.amountCents > 0
+          ? {
+              id: id + 1,
+              invoiceId: id,
+              amountCents: input.initialPayment.amountCents,
+              method: input.initialPayment.method || 'Other',
+              paidDate: input.initialPayment.paidDate || input.dueDate || todayIso(),
+              note: (input.initialPayment.note || '').trim(),
+              recordedBy: actorName,
+              proofDataUrl: null,
+              proofName: null,
+              createdAt: new Date().toISOString(),
+            }
+          : null;
+      const paidCents = initPay ? initPay.amountCents : 0;
+      const status: InvoiceStatus =
+        amountCents === 0 || paidCents >= amountCents
+          ? 'paid'
+          : paidCents > 0
+            ? 'partial'
+            : 'open';
       const inv: Invoice = {
         id,
         number: `INV-${year}-${seq}`,
@@ -1318,16 +1347,17 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
         discounts: input.discounts,
         pastDueCents: input.pastDueCents,
         amountCents,
-        paidCents: 0,
-        status: amountCents === 0 ? 'paid' : 'open',
+        paidCents,
+        status,
         notes: input.notes.trim(),
-        payments: [],
+        recordsOnly: Boolean(input.recordsOnly),
+        payments: initPay ? [initPay] : [],
         createdAt: new Date().toISOString(),
         createdBy: actorName,
       };
       mutate((prev) => ({
         ...prev,
-        nextId: id + 1,
+        nextId: id + (initPay ? 2 : 1),
         invoices: [inv, ...prev.invoices],
       }));
       return inv;
@@ -1356,7 +1386,8 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
   );
 
   const addInvoicePayment = useCallback(
-    (id: number, input: { amountCents: number; method: string; note: string; proofDataUrl?: string | null; proofName?: string | null }) => {
+    (id: number, input: { amountCents: number; method: string; paidDate?: string; note: string; proofDataUrl?: string | null; proofName?: string | null }) => {
+      const effectivePaidDate = input.paidDate?.trim() || todayIso();
       mutate((prev) => {
         const payId = prev.nextId;
         const target = prev.invoices.find((i) => i.id === id);
@@ -1370,6 +1401,7 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
               invoiceId: id,
               amountCents: input.amountCents,
               method: input.method,
+              paidDate: effectivePaidDate,
               note: input.note.trim(),
               recordedBy: actorName,
               proofDataUrl: input.proofDataUrl ?? null,
@@ -1386,7 +1418,7 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
                 { ...prev, nextId: payId + 1 },
                 'Payment recorded',
                 `${target.number} · ${target.residentName}`,
-                `$${(input.amountCents / 100).toFixed(2)} via ${input.method}.`,
+                `$${(input.amountCents / 100).toFixed(2)} via ${input.method} on ${effectivePaidDate}.`,
                 actorName
               )
             : prev.auditLog,
@@ -1440,6 +1472,31 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
             target && (status === 'void' || target.status === 'void' || status === 'carried')
               ? withAudit(prev, `Invoice ${status}`, `${target.number} · ${target.residentName}`, `Changed from ${target.status} to ${status}.`, actorName)
               : prev.auditLog,
+        };
+      });
+    },
+    [actorName, mutate]
+  );
+
+  const setInvoiceRecordsOnly = useCallback(
+    (id: number, recordsOnly: boolean) => {
+      mutate((prev) => {
+        const target = prev.invoices.find((i) => i.id === id);
+        return {
+          ...prev,
+          nextId: prev.nextId + 1,
+          invoices: prev.invoices.map((inv) => (inv.id === id ? { ...inv, recordsOnly } : inv)),
+          auditLog: target
+            ? withAudit(
+                prev,
+                recordsOnly ? 'Invoice marked records-only' : 'Invoice added to ledger',
+                `${target.number} · ${target.residentName}`,
+                recordsOnly
+                  ? 'Marked as "For records only — do not deduct from ledger".'
+                  : 'Included in live ledger and balance calculations.',
+                actorName
+              )
+            : prev.auditLog,
         };
       });
     },
@@ -1510,7 +1567,8 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
   );
 
   const addBackRentPayment = useCallback(
-    (id: number, amountCents: number, method: string, note: string) => {
+    (id: number, amountCents: number, method: string, note: string, paidDate?: string) => {
+      const effectivePaidDate = paidDate?.trim() || todayIso();
       mutate((prev) => ({
         ...prev,
         nextId: prev.nextId + 1,
@@ -1519,7 +1577,10 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
             ? {
                 ...inv,
                 paidCents: inv.paidCents + amountCents,
-                payments: [{ id: prev.nextId, amountCents, method, note, createdAt: new Date().toISOString() }, ...inv.payments],
+                payments: [
+                  { id: prev.nextId, amountCents, method, paidDate: effectivePaidDate, note, createdAt: new Date().toISOString() },
+                  ...inv.payments,
+                ],
               }
             : inv
         ),
@@ -2715,6 +2776,7 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
     addInvoicePayment,
     removeInvoicePayment,
     setInvoiceStatus,
+    setInvoiceRecordsOnly,
     setInvoiceUnableNote,
     setInvoicePastDue,
     createBackRentInvoice,

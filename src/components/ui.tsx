@@ -179,8 +179,8 @@ export function StatTile({
 }: {
   label: string;
   value: React.ReactNode;
-  note?: string;
-  tone?: 'plain' | 'good' | 'owed';
+  note?: React.ReactNode;
+  tone?: 'plain' | 'good' | 'due' | 'owed';
   icon?: LucideIcon;
   href?: string;
 }) {
@@ -194,6 +194,7 @@ export function StatTile({
         className={cn(
           'mt-2 block font-display text-[1.65rem] leading-none tabular-nums sm:text-3xl',
           tone === 'good' && 'text-ok-deep',
+          tone === 'due' && 'text-due',
           tone === 'owed' && 'text-danger'
         )}
       >
@@ -237,9 +238,9 @@ export function PrintLogo({ className }: { className?: string }) {
 
 const STATUS_STYLE: Record<InvoiceStatus, { cls: string; icon?: LucideIcon }> = {
   paid: { cls: 'bg-ok-soft text-ok-ink', icon: CheckCircle2 },
-  open: { cls: 'bg-warn-soft text-warn-ink', icon: Clock },
-  signed: { cls: 'bg-warn-soft text-warn-ink', icon: Clock },
-  partial: { cls: 'bg-warn-soft text-warn-ink', icon: Clock },
+  open: { cls: 'bg-due-soft text-due-ink', icon: Clock },
+  signed: { cls: 'bg-due-soft text-due-ink', icon: Clock },
+  partial: { cls: 'bg-due-soft text-due-ink', icon: Clock },
   overdue: { cls: 'bg-danger-soft text-danger-ink', icon: AlertCircle },
   void: { cls: 'bg-line text-muted' },
   carried: { cls: 'border border-line bg-page text-ink' },
@@ -248,7 +249,7 @@ const STATUS_STYLE: Record<InvoiceStatus, { cls: string; icon?: LucideIcon }> = 
 export function InvoiceStatusBadge({
   invoice,
 }: {
-  invoice: Pick<Invoice, 'status' | 'dueDate' | 'amountCents' | 'paidCents'>;
+  invoice: Pick<Invoice, 'status' | 'dueDate' | 'amountCents' | 'paidCents' | 'recordsOnly'>;
 }) {
   const eff = effectiveInvoiceStatus(invoice);
   const cfg = STATUS_STYLE[eff];

@@ -28,12 +28,15 @@ import {
   canSeeVisitors,
   cn,
   firstName,
+  formatInvoiceDueLabel,
+  formatMediumDate,
   formatMoney,
   formatTimestamp,
   formatWeekRange,
   formatWeekdayDate,
-  invoiceBalance,
+  invoiceRentUrgency,
   isCoordinator,
+  liveLedgerInvoiceBalance,
   mondayOf,
   todayIso,
 } from '../lib/format';
@@ -76,7 +79,9 @@ function StaffHome() {
     myHouse === null ? true : inv.houseNumber === myHouse
   );
 
+  const today = todayIso();
   const owedByHouse = new Map<number, number>();
+  const pastDueByHouse = new Map<number, number>();
   let totalOwed = 0;
   let unpaidCount = 0;
   let dueFridayCents = 0;
@@ -85,24 +90,28 @@ function StaffHome() {
 
   for (const inv of visibleInvoices) {
     const h = activeHouseMap.get(inv.residentId);
-    const bal = invoiceBalance(inv);
+    const bal = liveLedgerInvoiceBalance(inv);
     if (h === undefined || bal <= 0) continue;
     totalOwed += bal;
     unpaidCount += 1;
     owedByHouse.set(h, (owedByHouse.get(h) ?? 0) + bal);
-    if (inv.dueDate === thisFri) {
+    const urgency = invoiceRentUrgency(inv, today);
+    if (urgency === 'past_due') {
+      earlierOwedCents += bal;
+      pastDueByHouse.set(h, (pastDueByHouse.get(h) ?? 0) + bal);
+    } else if (inv.dueDate <= thisFri) {
       dueFridayCents += bal;
       dueFridayCount += 1;
-    } else if (inv.dueDate < thisFri) {
-      earlierOwedCents += bal;
     }
   }
 
   let collectedWeekCents = 0;
   let collectedWeekCount = 0;
   for (const inv of visibleInvoices) {
+    if (inv.recordsOnly) continue;
     for (const p of inv.payments) {
-      if (p.createdAt.slice(0, 10) >= thisMon) {
+      const pDate = p.paidDate || p.createdAt.slice(0, 10);
+      if (pDate >= thisMon) {
         collectedWeekCents += p.amountCents;
         collectedWeekCount += 1;
       }
@@ -154,11 +163,28 @@ function StaffHome() {
               label="Owed across all houses"
               value={formatMoney(totalOwed)}
               note={
-                unpaidCount === 0
-                  ? 'Every invoice is paid'
-                  : `${unpaidCount} ${unpaidCount === 1 ? 'invoice' : 'invoices'} not paid yet`
+                unpaidCount === 0 ? (
+                  'Every invoice is paid'
+                ) : (
+                  <>
+                    {earlierOwedCents > 0 ? (
+                      <span className="font-semibold text-danger-ink">
+                        {formatMoney(earlierOwedCents)} past due
+                      </span>
+                    ) : null}
+                    {earlierOwedCents > 0 && dueFridayCents > 0 ? ' · ' : null}
+                    {dueFridayCents > 0 ? (
+                      <span className="font-semibold text-due-ink">
+                        {formatMoney(dueFridayCents)} due Friday
+                      </span>
+                    ) : null}
+                    {earlierOwedCents === 0 && dueFridayCents === 0
+                      ? `${unpaidCount} ${unpaidCount === 1 ? 'invoice' : 'invoices'} not paid yet`
+                      : null}
+                  </>
+                )
               }
-              tone={totalOwed > 0 ? 'owed' : 'plain'}
+              tone={earlierOwedCents > 0 ? 'owed' : totalOwed > 0 ? 'due' : 'plain'}
               icon={AlertCircle}
               href="#/invoices"
             />
@@ -181,10 +207,20 @@ function StaffHome() {
             <StatTile
               label="Rent due this Friday"
               value={formatMoney(dueFridayCents)}
-              note={`${formatWeekdayDate(thisFri)} · ${dueFridayCount} ${
-                dueFridayCount === 1 ? 'invoice' : 'invoices'
-              }${earlierOwedCents > 0 ? ` · plus ${formatMoney(earlierOwedCents)} from earlier weeks` : ''}`}
-              tone={dueFridayCents > 0 ? 'owed' : 'plain'}
+              note={
+                <>
+                  <span>
+                    {formatWeekdayDate(thisFri)} · {dueFridayCount}{' '}
+                    {dueFridayCount === 1 ? 'invoice' : 'invoices'}
+                  </span>
+                  {earlierOwedCents > 0 ? (
+                    <span className="block font-semibold text-danger-ink">
+                      Plus {formatMoney(earlierOwedCents)} past due
+                    </span>
+                  ) : null}
+                </>
+              }
+              tone={dueFridayCents > 0 ? 'due' : 'plain'}
               icon={Calendar}
               href="#/invoices"
             />
@@ -255,6 +291,7 @@ function StaffHome() {
           <ul className="overflow-hidden rounded-lg border border-line bg-card shadow-sm">
             {beds.houses.map((bh) => {
               const owed = owedByHouse.get(bh.house) ?? 0;
+              const pastDue = pastDueByHouse.get(bh.house) ?? 0;
               const mgrs = managersByHouse.get(bh.house);
               const isH4 = bh.house === 4;
               return (
@@ -283,7 +320,7 @@ function StaffHome() {
                     <p
                       className={cn(
                         'font-display text-lg leading-tight tabular-nums',
-                        owed > 0 && 'text-danger'
+                        pastDue > 0 ? 'text-danger' : owed > 0 && 'text-due'
                       )}
                     >
                       {formatMoney(owed)}
@@ -291,10 +328,10 @@ function StaffHome() {
                     <p
                       className={cn(
                         'text-xs font-semibold',
-                        owed > 0 ? 'text-danger-ink' : 'text-ok-ink'
+                        pastDue > 0 ? 'text-danger-ink' : owed > 0 ? 'text-due-ink' : 'text-ok-ink'
                       )}
                     >
-                      {owed > 0 ? 'Owed' : 'Nothing owed'}
+                      {pastDue > 0 ? 'Past due' : owed > 0 ? 'Due Friday' : 'Nothing owed'}
                     </p>
                   </div>
                 </li>
@@ -330,25 +367,41 @@ function StaffHome() {
           </Card>
         ) : (
           <div className="space-y-3">
-            {recentInvoices.map((inv) => (
-              <Link key={inv.id} href={`/invoices/${inv.id}`} className="block">
-                <Card house={inv.houseNumber} className="transition-colors hover:border-accent-deep">
-                  <div className="flex items-start justify-between gap-3">
-                    <div className="min-w-0">
-                      <p className="text-xs text-muted">{inv.number}</p>
-                      <p className="font-semibold break-words">{inv.residentName}</p>
-                      <p className="text-sm text-muted">{inv.periodLabel}</p>
+            {recentInvoices.map((inv) => {
+              const urgency = invoiceRentUrgency(inv, today);
+              return (
+                <Link key={inv.id} href={`/invoices/${inv.id}`} className="block">
+                  <Card house={inv.houseNumber} className="transition-colors hover:border-accent-deep">
+                    <div className="flex items-start justify-between gap-3">
+                      <div className="min-w-0">
+                        <p className="text-xs text-muted">{inv.number}</p>
+                        <p className="font-semibold break-words">{inv.residentName}</p>
+                        <p className="text-sm text-muted">
+                          {formatInvoiceDueLabel(inv.dueDate, inv.weekStarts.length)}
+                        </p>
+                        {inv.recordsOnly ? (
+                          <p className="mt-0.5 text-xs font-semibold text-accent-ink">
+                            For records only · do not deduct from ledger
+                          </p>
+                        ) : null}
+                      </div>
+                      <div className="flex shrink-0 flex-col items-end gap-1.5 text-right">
+                        <p
+                          className={cn(
+                            'font-display text-xl tabular-nums',
+                            urgency === 'past_due' && 'text-danger',
+                            urgency === 'due_friday' && 'text-due'
+                          )}
+                        >
+                          {formatMoney(inv.amountCents)}
+                        </p>
+                        <InvoiceStatusBadge invoice={inv} />
+                      </div>
                     </div>
-                    <div className="flex shrink-0 flex-col items-end gap-1.5 text-right">
-                      <p className="font-display text-xl tabular-nums">
-                        {formatMoney(inv.amountCents)}
-                      </p>
-                      <InvoiceStatusBadge invoice={inv} />
-                    </div>
-                  </div>
-                </Card>
-              </Link>
-            ))}
+                  </Card>
+                </Link>
+              );
+            })}
           </div>
         )}
       </section>
@@ -392,15 +445,15 @@ function ResidentHome() {
   const myInvoices = state.invoices.filter((i) => i.residentId === access.residentId);
   const toSign = myInvoices.filter((i) => i.status === 'open');
   const unpaid = myInvoices
-    .filter((i) => invoiceBalance(i) > 0)
+    .filter((i) => liveLedgerInvoiceBalance(i) > 0)
     .sort((a, b) => a.dueDate.localeCompare(b.dueDate));
-  const totalOwed = unpaid.reduce((s, i) => s + invoiceBalance(i), 0);
+  const totalOwed = unpaid.reduce((s, i) => s + liveLedgerInvoiceBalance(i), 0);
   const nextDue = unpaid[0];
   const isLate = !!nextDue && nextDue.dueDate < today;
 
   const recentPayments = myInvoices
     .flatMap((i) => i.payments)
-    .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
+    .sort((a, b) => (b.paidDate || b.createdAt).localeCompare(a.paidDate || a.createdAt))
     .slice(0, 5);
 
   const openContract = state.contracts.find(
@@ -427,18 +480,25 @@ function ResidentHome() {
         {totalOwed > 0 && nextDue ? (
           <>
             <p className="text-sm font-semibold text-muted">You owe</p>
-            <p className="mt-1 font-display text-5xl leading-none tabular-nums">
+            <p
+              className={cn(
+                'mt-1 font-display text-5xl leading-none tabular-nums',
+                isLate ? 'text-danger' : 'text-due'
+              )}
+            >
               {formatMoney(totalOwed)}
             </p>
-            <p className={cn('mt-3 text-base font-semibold', isLate ? 'text-danger-ink' : 'text-ink')}>
+            <p className={cn('mt-3 text-base font-semibold', isLate ? 'text-danger-ink' : 'text-due-ink')}>
               {isLate
-                ? `Was due ${formatWeekdayDate(nextDue.dueDate)}`
+                ? `Past due (was due ${formatWeekdayDate(nextDue.dueDate)})`
                 : nextDue.dueDate === today
                   ? 'Due today'
                   : `Due ${formatWeekdayDate(nextDue.dueDate)}`}
             </p>
             <p className="mt-1 text-sm text-muted">
-              {unpaid.length === 1 ? nextDue.periodLabel : `${unpaid.length} invoices not paid yet`}
+              {unpaid.length === 1
+                ? formatInvoiceDueLabel(nextDue.dueDate, nextDue.weekStarts.length)
+                : `${unpaid.length} invoices not paid yet`}
             </p>
             <Link
               href={`/invoices/${nextDue.id}`}
@@ -505,7 +565,7 @@ function ResidentHome() {
             <p className="text-xs font-bold tracking-wide text-danger-ink uppercase">
               Needs your signature
             </p>
-            <h2 className="mt-1 text-xl">{inv.periodLabel}</h2>
+            <h2 className="mt-1 text-xl">{formatInvoiceDueLabel(inv.dueDate, inv.weekStarts.length)}</h2>
             <p className="mt-1 font-display text-3xl tabular-nums">{formatMoney(inv.amountCents)}</p>
             <div className="mt-4">
               <Link href={`/invoices/${inv.id}`} className={buttonClass('primary', 'md', 'w-full')}>
@@ -547,7 +607,9 @@ function ResidentHome() {
                   </span>
                   <span className="min-w-0 flex-1">
                     <span className="block font-semibold">{p.method || 'Payment'}</span>
-                    <span className="block text-xs text-muted">{formatTimestamp(p.createdAt)}</span>
+                    <span className="block text-xs text-muted">
+                      {p.paidDate ? formatMediumDate(p.paidDate) : formatTimestamp(p.createdAt)}
+                    </span>
                   </span>
                   <span className="shrink-0 font-display text-lg tabular-nums">
                     {formatMoney(p.amountCents)}

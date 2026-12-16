@@ -100,6 +100,7 @@ export interface InvoicePayment {
   invoiceId: number;
   amountCents: number;
   method: string;
+  paidDate?: string;
   note: string;
   recordedBy: string;
   proofDataUrl?: string | null;
@@ -127,6 +128,7 @@ export interface Invoice {
   signatureData?: string | null;
   unableNote?: string | null;
   notes: string;
+  recordsOnly?: boolean;
   payments: InvoicePayment[];
   createdAt: string;
   createdBy: string;
@@ -146,6 +148,7 @@ export interface BackRentInvoice {
     id: number;
     amountCents: number;
     method: string;
+    paidDate?: string;
     note: string;
     createdAt: string;
   }[];
@@ -193,6 +196,7 @@ export interface FormerResident {
     id: number;
     amountCents: number;
     method: string;
+    paidDate?: string;
     note: string;
     createdAt: string;
   }[];

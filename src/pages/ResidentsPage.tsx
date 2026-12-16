@@ -17,10 +17,12 @@ import {
 import { HOUSES, PAYMENT_METHODS } from '../lib/constants';
 import {
   cn,
+  formatInvoiceDueLabel,
   formatMediumDate,
   formatMoney,
-  invoiceBalance,
+  invoiceRentUrgency,
   isCoordinator,
+  liveLedgerInvoiceBalance,
   todayIso,
 } from '../lib/format';
 import { Link, navigate } from '../lib/router';
@@ -159,7 +161,7 @@ export function ResidentsListPage() {
         const former = formerByResidentId.get(r.id);
         const invOwed = state.invoices
           .filter((i) => i.residentId === r.id)
-          .reduce((s, i) => s + invoiceBalance(i), 0);
+          .reduce((s, i) => s + liveLedgerInvoiceBalance(i), 0);
         const owedDisplay =
           r.status === 'moved_out'
             ? former?.owedAtMoveOutCents !== null && former?.owedAtMoveOutCents !== undefined
@@ -387,14 +389,16 @@ export function ResidentsListPage() {
       ) : (
         <div className="space-y-3">
           {shown.map((r) => {
-            const invOwed = state.invoices
-              .filter((i) => i.residentId === r.id)
-              .reduce((s, i) => s + invoiceBalance(i), 0);
+            const resInvoices = state.invoices.filter((i) => i.residentId === r.id);
+            const invOwed = resInvoices.reduce((s, i) => s + liveLedgerInvoiceBalance(i), 0);
+            const hasPastDue = resInvoices.some((i) => invoiceRentUrgency(i) === 'past_due');
             const former = formerByResidentId.get(r.id);
             const isMovedOut = r.status === 'moved_out';
             const displayOwed = isMovedOut
               ? (former?.stillOwesCents ?? invOwed)
               : invOwed;
+            const isRed = displayOwed > 0 && (isMovedOut || hasPastDue);
+            const isOrange = displayOwed > 0 && !isRed;
             return (
               <Link key={r.id} href={`/residents/${r.id}`} className="block">
                 <Card
@@ -433,19 +437,36 @@ export function ResidentsListPage() {
                       </div>
                     </div>
                     <div className="shrink-0 text-right">
-                      <p className={cn('font-display text-lg tabular-nums', displayOwed > 0 && 'text-danger')}>
+                      <p
+                        className={cn(
+                          'font-display text-lg tabular-nums',
+                          isRed && 'text-danger',
+                          isOrange && 'text-due'
+                        )}
+                      >
                         {isMovedOut && former?.stillOwesCents === null && invOwed === 0
                           ? '—'
                           : formatMoney(displayOwed)}
                       </p>
-                      <p className={cn('text-xs font-semibold', displayOwed > 0 ? 'text-danger-ink' : 'text-ok-ink')}>
+                      <p
+                        className={cn(
+                          'text-xs font-semibold',
+                          isRed
+                            ? 'text-danger-ink'
+                            : isOrange
+                              ? 'text-due-ink'
+                              : 'text-ok-ink'
+                        )}
+                      >
                         {isMovedOut
                           ? displayOwed > 0
                             ? 'Still owes'
                             : 'Moved out'
-                          : displayOwed > 0
-                            ? 'Owed'
-                            : 'Paid up'}
+                          : isRed
+                            ? 'Past due'
+                            : isOrange
+                              ? 'Due Friday'
+                              : 'Paid up'}
                       </p>
                     </div>
                   </div>
@@ -482,7 +503,8 @@ export function ResidentDetailPage({ id }: { id: number }) {
 
   const coord = isCoordinator(access);
   const invoices = state.invoices.filter((i) => i.residentId === res.id);
-  const owedCents = invoices.reduce((s, i) => s + invoiceBalance(i), 0);
+  const owedCents = invoices.reduce((s, i) => s + liveLedgerInvoiceBalance(i), 0);
+  const hasPastDue = invoices.some((i) => invoiceRentUrgency(i) === 'past_due');
 
   function save(e: React.FormEvent) {
     e.preventDefault();
@@ -586,8 +608,13 @@ export function ResidentDetailPage({ id }: { id: number }) {
       <Card className="space-y-3">
         <div className="flex items-center justify-between">
           <h2 className="text-xl">Invoices</h2>
-          <span className={cn('font-display text-lg tabular-nums', owedCents > 0 ? 'text-danger' : 'text-ok-deep')}>
-            {formatMoney(owedCents)} owed
+          <span
+            className={cn(
+              'font-display text-lg tabular-nums',
+              owedCents > 0 ? (hasPastDue ? 'text-danger' : 'text-due') : 'text-ok-deep'
+            )}
+          >
+            {formatMoney(owedCents)} {hasPastDue ? 'past due' : owedCents > 0 ? 'due' : 'owed'}
           </span>
         </div>
         {invoices.length === 0 ? (
@@ -598,8 +625,13 @@ export function ResidentDetailPage({ id }: { id: number }) {
               <li key={inv.id} className="py-2.5 first:pt-0 last:pb-0">
                 <Link href={`/invoices/${inv.id}`} className="flex items-center justify-between gap-3">
                   <div>
-                    <p className="font-semibold">{inv.periodLabel}</p>
-                    <p className="text-xs text-muted">{inv.number}</p>
+                    <p className="font-semibold">
+                      {formatInvoiceDueLabel(inv.dueDate, inv.weekStarts.length)}
+                    </p>
+                    <p className="text-xs text-muted">
+                      {inv.number}
+                      {inv.recordsOnly ? ' · For records only (do not deduct from ledger)' : ''}
+                    </p>
                   </div>
                   <div className="flex items-center gap-2">
                     <span className="font-semibold tabular-nums">{formatMoney(inv.amountCents)}</span>
@@ -758,6 +790,7 @@ export function FormerResidentDetailPage({ id }: { id: number }) {
   const { state, access, updateFormerResident, addFormerPayment } = useStore();
   const entry = state.formerResidents.find((f) => f.id === id);
   const [amount, setAmount] = useState('');
+  const [payDate, setPayDate] = useState(() => todayIso());
   const [method, setMethod] = useState('Square');
   const [note, setNote] = useState('');
   const [notes, setNotes] = useState(entry?.notes ?? '');
@@ -808,16 +841,20 @@ export function FormerResidentDetailPage({ id }: { id: number }) {
           onSubmit={(e) => {
             e.preventDefault();
             const c = Math.round(Number(amount) * 100);
-            if (c > 0) {
-              addFormerPayment(entry.id, c, method, note);
+            if (c > 0 && payDate) {
+              addFormerPayment(entry.id, c, method, note, payDate);
               setAmount('');
+              setPayDate(todayIso());
               setNote('');
             }
           }}
         >
-          <div className="grid gap-3 sm:grid-cols-2">
+          <div className="grid gap-3 sm:grid-cols-3">
             <Field label="Amount ($)">
               <input className={inputClass} type="number" step="0.01" min={0} value={amount} onChange={(e) => setAmount(e.target.value)} required />
+            </Field>
+            <Field label="Payment date">
+              <input className={inputClass} type="date" value={payDate} onChange={(e) => setPayDate(e.target.value)} required />
             </Field>
             <Field label="Method">
               <select className={inputClass} value={method} onChange={(e) => setMethod(e.target.value)}>
@@ -834,7 +871,10 @@ export function FormerResidentDetailPage({ id }: { id: number }) {
           <ul className="divide-y divide-line border-t border-line pt-2 text-sm">
             {entry.payments.map((p) => (
               <li key={p.id} className="flex justify-between py-2">
-                <span>{p.method}{p.note ? ` · ${p.note}` : ''}</span>
+                <span>
+                  {p.paidDate ? `${formatMediumDate(p.paidDate)} · ` : ''}
+                  {p.method}{p.note ? ` · ${p.note}` : ''}
+                </span>
                 <span className="font-semibold tabular-nums">{formatMoney(p.amountCents)}</span>
               </li>
             ))}

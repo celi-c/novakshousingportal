@@ -32,6 +32,9 @@
   --warn: 224 161 0;
   --warn-ink: 122 79 0;
   --warn-soft: 255 241 204;
+  --due: 234 88 12;
+  --due-ink: 194 65 12;
+  --due-soft: 255 237 213;
   --fs-sm: 1rem;
   --lh-sm: 1.5rem;
   --fs-xs: 0.8125rem;
@@ -93,6 +96,9 @@ html[data-house="4"] {
   --color-warn: rgb(var(--warn));
   --color-warn-ink: rgb(var(--warn-ink));
   --color-warn-soft: rgb(var(--warn-soft));
+  --color-due: rgb(var(--due));
+  --color-due-ink: rgb(var(--due-ink));
+  --color-due-soft: rgb(var(--due-soft));
 
   --font-sans: "Inter", ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;
   --font-display: "Archivo Black", "Arial Black", Impact, ui-sans-serif, sans-serif;

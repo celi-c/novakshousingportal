@@ -1,4 +1,4 @@
-import { formatWeekRange } from './format';
+import { formatInvoiceDueLabel, formatWeekRange } from './format';
 import { HOUSES, PROGRAMS } from './constants';
 import { computeLedgerRow } from './ledgerCalc';
 import type {
@@ -261,12 +261,8 @@ export function convertNovakBackupToAppState(raw: RawNovakBackup): {
     const rateCents = Number(inv.weekly_rent_cents) || res?.weeklyRentCents || 19000;
     const amountCents = Number(inv.amount_cents) || rateCents * weeks;
     const pastDueCents = Math.max(0, amountCents - rateCents * weeks);
-    const periodLabel =
-      weeks === 1
-        ? formatWeekRange(start)
-        : weeks === 2
-          ? `Two weeks (${formatWeekRange(start)})`
-          : `Month (${weeks} weeks from ${start})`;
+    const dueDate = String(inv.due_date || addDaysIso(start, 4));
+    const periodLabel = formatInvoiceDueLabel(dueDate, weeks);
 
     return {
       id,
@@ -276,7 +272,7 @@ export function convertNovakBackupToAppState(raw: RawNovakBackup): {
       houseNumber: res?.houseNumber ?? 4,
       weekStarts,
       periodLabel,
-      dueDate: String(inv.due_date || addDaysIso(start, 4)),
+      dueDate,
       rateCents,
       discounts: [],
       pastDueCents,

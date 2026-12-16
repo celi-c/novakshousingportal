@@ -30,12 +30,17 @@ import {
   cn,
   effectiveInvoiceStatus,
   formatDiscount,
+  formatInvoiceDueLabel,
   formatMediumDate,
   formatMoney,
   formatShortDate,
   formatTimestamp,
+  formatWeekdayDate,
+  fridayOf,
   invoiceBalance,
+  invoiceRentUrgency,
   isCoordinator,
+  liveLedgerInvoiceBalance,
   mondayOf,
   todayIso,
 } from '../lib/format';
@@ -58,19 +63,23 @@ export function InvoicesListPage() {
     return myHouse === null ? true : inv.houseNumber === myHouse;
   });
 
-  const shown = all.filter((inv) => {
-    if (filter === 'current') return inv.status !== 'carried';
-    if (filter === 'overdue') return effectiveInvoiceStatus(inv, today) === 'overdue';
-    return inv.status === filter;
-  });
+  const shown = all
+    .filter((inv) => {
+      if (filter === 'current') return inv.status !== 'carried';
+      if (filter === 'overdue') return effectiveInvoiceStatus(inv, today) === 'overdue';
+      return inv.status === filter;
+    })
+    .sort((a, b) => (b.dueDate || '').localeCompare(a.dueDate || '') || b.id - a.id);
 
   const carriedHidden = filter === 'current' ? all.length - shown.length : 0;
 
-  const groups: { label: string; items: typeof shown }[] = [];
+  const groups: { key: string; label: string; items: typeof shown }[] = [];
   for (const inv of shown) {
+    const key = inv.dueDate || 'none';
+    const label = inv.dueDate ? `Due ${formatMediumDate(inv.dueDate)}` : 'No due date';
     const last = groups[groups.length - 1];
-    if (last && last.label === inv.periodLabel) last.items.push(inv);
-    else groups.push({ label: inv.periodLabel, items: [inv] });
+    if (last && last.key === key) last.items.push(inv);
+    else groups.push({ key, label, items: [inv] });
   }
 
   return (
@@ -142,30 +151,44 @@ export function InvoicesListPage() {
       ) : (
         <div className="space-y-6">
           {groups.map((g) => (
-            <section key={g.label}>
+            <section key={g.key}>
               <h2 className="mb-2 text-xl">{g.label}</h2>
               <div className="space-y-3">
-                {g.items.map((inv) => (
-                  <Link key={inv.id} href={`/invoices/${inv.id}`} className="block">
-                    <Card house={inv.houseNumber} className="transition-colors hover:border-accent-deep">
-                      <div className="flex items-start justify-between gap-3">
-                        <div className="min-w-0">
-                          <p className="text-xs text-muted">{inv.number}</p>
-                          <p className="truncate font-semibold">{inv.residentName}</p>
-                          <p className="text-sm text-muted">
-                            {inv.dueDate ? `Due ${formatMediumDate(inv.dueDate)}` : 'Due Friday'}
-                          </p>
+                {g.items.map((inv) => {
+                  const urgency = invoiceRentUrgency(inv, today);
+                  return (
+                    <Link key={inv.id} href={`/invoices/${inv.id}`} className="block">
+                      <Card house={inv.houseNumber} className="transition-colors hover:border-accent-deep">
+                        <div className="flex items-start justify-between gap-3">
+                          <div className="min-w-0">
+                            <p className="text-xs text-muted">{inv.number}</p>
+                            <p className="truncate font-semibold">{inv.residentName}</p>
+                            <p className="text-sm text-muted">
+                              {formatInvoiceDueLabel(inv.dueDate, inv.weekStarts.length)}
+                            </p>
+                            {inv.recordsOnly ? (
+                              <p className="mt-0.5 text-xs font-semibold text-accent-ink">
+                                For records only · do not deduct from ledger
+                              </p>
+                            ) : null}
+                          </div>
+                          <div className="flex shrink-0 flex-col items-end gap-1.5 text-right">
+                            <p
+                              className={cn(
+                                'font-display text-xl tabular-nums',
+                                urgency === 'past_due' && 'text-danger',
+                                urgency === 'due_friday' && 'text-due'
+                              )}
+                            >
+                              {formatMoney(inv.amountCents)}
+                            </p>
+                            <InvoiceStatusBadge invoice={inv} />
+                          </div>
                         </div>
-                        <div className="flex shrink-0 flex-col items-end gap-1.5 text-right">
-                          <p className="font-display text-xl tabular-nums">
-                            {formatMoney(inv.amountCents)}
-                          </p>
-                          <InvoiceStatusBadge invoice={inv} />
-                        </div>
-                      </div>
-                    </Card>
-                  </Link>
-                ))}
+                      </Card>
+                    </Link>
+                  );
+                })}
               </div>
             </section>
           ))}
@@ -216,34 +239,48 @@ export function NewInvoicePage({ initialResidentId }: { initialResidentId?: numb
   const isAdmin = access?.kind === 'admin';
   const coord = isCoordinator(access);
   const myHouse = isAdmin && !coord ? access.profile.houseNumber : null;
-  const residents = isAdmin
+  const activeResidents = isAdmin
     ? state.residents.filter(
         (r) => r.status === 'active' && (myHouse === null || r.houseNumber === myHouse)
       )
     : [];
+  const movedOutResidents = isAdmin
+    ? state.residents.filter(
+        (r) => r.status === 'moved_out' && (myHouse === null || r.houseNumber === myHouse)
+      )
+    : [];
+  const allEligibleResidents = [...activeResidents, ...movedOutResidents];
 
-  const defaultRes = residents.find((r) => r.id === initialResidentId) ?? residents[0];
+  const defaultRes =
+    allEligibleResidents.find((r) => r.id === initialResidentId) ?? activeResidents[0] ?? movedOutResidents[0];
+  const [recordsOnly, setRecordsOnly] = useState(
+    () => defaultRes?.status === 'moved_out'
+  );
   const [residentId, setResidentId] = useState(defaultRes?.id ?? 0);
   const [rateText, setRateText] = useState(
     String(((defaultRes?.weeklyRentCents ?? ORG.weeklyRentCents) / 100).toFixed(0))
   );
-  const [firstWeek, setFirstWeek] = useState(() => mondayOf());
+  const [dueDate, setDueDate] = useState(() => fridayOf());
   const [weekCount, setWeekCount] = useState(1);
-  const [dueDate, setDueDate] = useState(() => addDays(mondayOf(), 4));
   const [pastDueText, setPastDueText] = useState('');
   const [notes, setNotes] = useState('');
+  const [markAlreadyPaid, setMarkAlreadyPaid] = useState(false);
+  const [alreadyPaidDate, setAlreadyPaidDate] = useState(() => fridayOf());
+  const [alreadyPaidMethod, setAlreadyPaidMethod] = useState('Other');
+  const [alreadyPaidNote, setAlreadyPaidNote] = useState('Documented manually in sheet');
   const [drafts, setDrafts] = useState<Record<string, WeekDiscountDraft>>({});
   const [error, setError] = useState<string | null>(null);
 
-  const weekStarts = useMemo(
-    () => Array.from({ length: weekCount }, (_, i) => addDays(firstWeek, i * 7)),
-    [firstWeek, weekCount]
-  );
+  const weekStarts = useMemo(() => {
+    const anchorMonday = mondayOf(dueDate || todayIso());
+    return Array.from({ length: weekCount }, (_, i) => addDays(anchorMonday, i * 7));
+  }, [dueDate, weekCount]);
 
   if (!isAdmin) {
     return <Banner tone="error">Only staff can create invoices.</Banner>;
   }
 
+  const selectableResidents = recordsOnly ? allEligibleResidents : activeResidents;
   const rateCents = Math.max(0, Math.round((Number(rateText) || 0) * 100));
   const pastDueCents = Math.max(0, Math.round((Number(pastDueText) || 0) * 100));
 
@@ -253,8 +290,25 @@ export function NewInvoicePage({ initialResidentId }: { initialResidentId?: numb
 
   function handleResidentChange(id: number) {
     setResidentId(id);
-    const r = residents.find((x) => x.id === id);
+    const r = allEligibleResidents.find((x) => x.id === id);
     if (r) setRateText((r.weeklyRentCents / 100).toFixed(0));
+  }
+
+  function handleRecordsOnlyChange(next: boolean) {
+    setRecordsOnly(next);
+    if (!next) {
+      setMarkAlreadyPaid(false);
+      if (activeResidents.length > 0 && !activeResidents.some((r) => r.id === residentId)) {
+        handleResidentChange(activeResidents[0].id);
+      }
+    }
+  }
+
+  function handleDueDateChange(nextDue: string) {
+    setDueDate(nextDue);
+    if (!markAlreadyPaid && nextDue) {
+      setAlreadyPaidDate(nextDue);
+    }
   }
 
   function collectDiscounts(): { discounts: InvoiceDiscount[]; totalCents: number; error: string | null } {
@@ -271,20 +325,22 @@ export function NewInvoicePage({ initialResidentId }: { initialResidentId?: numb
       }
       if (d.other) {
         const c = Math.round(Number(d.otherText) * 100);
+        const weekDueLabel = formatShortDate(addDays(dueDate || todayIso(), i * 7));
         if (!Number.isFinite(c) || c <= 0) {
-          return { discounts: out, totalCents: 0, error: `Enter the other approved amount for week of ${formatShortDate(ws)}.` };
+          return { discounts: out, totalCents: 0, error: `Enter the other approved amount for due ${weekDueLabel}.` };
         }
         if (d.otherNote.trim().length < 2) {
-          return { discounts: out, totalCents: 0, error: `Write who approved the other amount for week of ${formatShortDate(ws)}.` };
+          return { discounts: out, totalCents: 0, error: `Write who approved the other amount for due ${weekDueLabel}.` };
         }
         out.push({ week: i, kind: 'other', cents: c, note: d.otherNote.trim() });
         weekDisc += c;
       }
       if (weekDisc > rateCents) {
+        const weekDueLabel = formatShortDate(addDays(dueDate || todayIso(), i * 7));
         return {
           discounts: out,
           totalCents: 0,
-          error: `Discounts on the week of ${formatShortDate(ws)} exceed the weekly rent.`,
+          error: `Discounts for due ${weekDueLabel} exceed the weekly rent.`,
         };
       }
     }
@@ -305,6 +361,10 @@ export function NewInvoicePage({ initialResidentId }: { initialResidentId?: numb
       setError(calc.error);
       return;
     }
+    if (recordsOnly && markAlreadyPaid && totalCents > 0 && !alreadyPaidDate) {
+      setError('Enter the payment date for this already-paid invoice.');
+      return;
+    }
     const inv = createInvoice({
       residentId,
       weekStarts,
@@ -313,6 +373,16 @@ export function NewInvoicePage({ initialResidentId }: { initialResidentId?: numb
       discounts: calc.discounts,
       pastDueCents,
       notes,
+      recordsOnly,
+      initialPayment:
+        recordsOnly && markAlreadyPaid && totalCents > 0
+          ? {
+              amountCents: totalCents,
+              method: alreadyPaidMethod,
+              paidDate: alreadyPaidDate || dueDate,
+              note: alreadyPaidNote,
+            }
+          : null,
     });
     navigate(`/invoices/${inv.id}`);
   }
@@ -322,10 +392,10 @@ export function NewInvoicePage({ initialResidentId }: { initialResidentId?: numb
       <PageHeader
         eyebrow="New bill"
         title="New invoice"
-        lede="Pick the resident, the weeks, and any approved discounts. Rent is due Friday."
+        lede="Pick the resident, any current or previous Friday due date, and approved discounts."
       />
 
-      {residents.length === 0 ? (
+      {allEligibleResidents.length === 0 ? (
         <Card>
           <p className="text-sm">Add a resident before writing an invoice.</p>
           <Link href="/residents" className={buttonClass('primary', 'md', 'mt-3')}>
@@ -335,6 +405,84 @@ export function NewInvoicePage({ initialResidentId }: { initialResidentId?: numb
       ) : (
         <>
           <Card className="space-y-4">
+            <div
+              className={cn(
+                'rounded-md border p-3.5 transition-colors space-y-3',
+                recordsOnly ? 'border-accent-deep bg-accent-soft/50' : 'border-line bg-page'
+              )}
+            >
+              <label className="flex cursor-pointer items-start gap-2.5 text-sm">
+                <input
+                  type="checkbox"
+                  className="mt-0.5 size-4 shrink-0 accent-[rgb(var(--accent-deep))]"
+                  checked={recordsOnly}
+                  onChange={(e) => handleRecordsOnlyChange(e.target.checked)}
+                />
+                <span>
+                  <span className="font-semibold text-ink">
+                    For records only — do not deduct from ledger
+                  </span>
+                  <span className="mt-0.5 block text-xs text-muted">
+                    Use for previous months already documented manually in the sheets. Keeps this invoice
+                    on file without affecting live resident balances or pushing payments to App payments.
+                  </span>
+                </span>
+              </label>
+
+              {recordsOnly ? (
+                <div className="border-t border-line/70 pt-3 pl-6.5 space-y-3">
+                  <label className="flex cursor-pointer items-center gap-2 text-sm font-semibold">
+                    <input
+                      type="checkbox"
+                      className="size-4 accent-[rgb(var(--accent-deep))]"
+                      checked={markAlreadyPaid}
+                      onChange={(e) => {
+                        setMarkAlreadyPaid(e.target.checked);
+                        if (e.target.checked && !alreadyPaidDate) {
+                          setAlreadyPaidDate(dueDate);
+                        }
+                      }}
+                    />
+                    <span>Already documented as paid in the sheets (mark paid now)</span>
+                  </label>
+                  {markAlreadyPaid ? (
+                    <div className="grid gap-3 sm:grid-cols-3">
+                      <Field label="Payment date">
+                        <input
+                          className={inputClass}
+                          type="date"
+                          value={alreadyPaidDate}
+                          onChange={(e) => setAlreadyPaidDate(e.target.value)}
+                          required
+                        />
+                      </Field>
+                      <Field label="Method">
+                        <select
+                          className={inputClass}
+                          value={alreadyPaidMethod}
+                          onChange={(e) => setAlreadyPaidMethod(e.target.value)}
+                        >
+                          {PAYMENT_METHODS.map((m) => (
+                            <option key={m} value={m}>
+                              {m}
+                            </option>
+                          ))}
+                        </select>
+                      </Field>
+                      <Field label="Payment note">
+                        <input
+                          className={inputClass}
+                          value={alreadyPaidNote}
+                          onChange={(e) => setAlreadyPaidNote(e.target.value)}
+                          placeholder="Documented in sheet"
+                        />
+                      </Field>
+                    </div>
+                  ) : null}
+                </div>
+              ) : null}
+            </div>
+
             <Field label="Resident">
               <select
                 className={inputClass}
@@ -342,26 +490,68 @@ export function NewInvoicePage({ initialResidentId }: { initialResidentId?: numb
                 onChange={(e) => handleResidentChange(Number(e.target.value))}
                 required
               >
-                {residents.map((r) => (
-                  <option key={r.id} value={r.id}>
-                    {r.displayName} · House {r.houseNumber}
-                  </option>
-                ))}
+                {selectableResidents.length === 0 ? (
+                  <option value={0}>No residents available</option>
+                ) : recordsOnly && movedOutResidents.length > 0 ? (
+                  <>
+                    {activeResidents.length > 0 ? (
+                      <optgroup label="Active residents">
+                        {activeResidents.map((r) => (
+                          <option key={r.id} value={r.id}>
+                            #{r.clientNumber} · {r.displayName} · House {r.houseNumber}
+                          </option>
+                        ))}
+                      </optgroup>
+                    ) : null}
+                    <optgroup label="Moved-out residents (previous months)">
+                      {movedOutResidents.map((r) => (
+                        <option key={r.id} value={r.id}>
+                          #{r.clientNumber} · {r.displayName} · House {r.houseNumber} (Moved out)
+                        </option>
+                      ))}
+                    </optgroup>
+                  </>
+                ) : (
+                  selectableResidents.map((r) => (
+                    <option key={r.id} value={r.id}>
+                      {r.displayName} · House {r.houseNumber}
+                    </option>
+                  ))
+                )}
               </select>
             </Field>
             <div className="grid gap-3 sm:grid-cols-3">
-              <Field label="First Monday">
+              <Field label="Due date" hint="Can be a previous month or upcoming Friday.">
                 <input
                   className={inputClass}
                   type="date"
-                  value={firstWeek}
-                  onChange={(e) => {
-                    const m = mondayOf(e.target.value);
-                    setFirstWeek(m);
-                    setDueDate(addDays(m, 4));
-                  }}
+                  value={dueDate}
+                  onChange={(e) => handleDueDateChange(e.target.value)}
                   required
                 />
+                <div className="mt-1.5 flex flex-wrap gap-2 text-xs">
+                  <button
+                    type="button"
+                    onClick={() => handleDueDateChange(addDays(fridayOf(), -7))}
+                    className="font-semibold text-muted hover:text-ink underline underline-offset-2 cursor-pointer"
+                  >
+                    Last Fri ({formatShortDate(addDays(fridayOf(), -7))})
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => handleDueDateChange(fridayOf())}
+                    className="font-semibold text-accent-ink underline underline-offset-2 cursor-pointer"
+                  >
+                    This Fri ({formatShortDate(fridayOf())})
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => handleDueDateChange(addDays(fridayOf(), 7))}
+                    className="font-semibold text-muted hover:text-ink underline underline-offset-2 cursor-pointer"
+                  >
+                    Next Fri ({formatShortDate(addDays(fridayOf(), 7))})
+                  </button>
+                </div>
               </Field>
               <Field label="Number of weeks">
                 <select
@@ -388,35 +578,25 @@ export function NewInvoicePage({ initialResidentId }: { initialResidentId?: numb
                 />
               </Field>
             </div>
-            <div className="grid gap-3 sm:grid-cols-2">
-              <Field label="Due date">
-                <input
-                  className={inputClass}
-                  type="date"
-                  value={dueDate}
-                  onChange={(e) => setDueDate(e.target.value)}
-                  required
-                />
-              </Field>
-              <Field label="Past due carried in ($)" hint="Optional. Adds to this invoice total.">
-                <input
-                  className={inputClass}
-                  type="number"
-                  min={0}
-                  step="0.01"
-                  placeholder="0.00"
-                  value={pastDueText}
-                  onChange={(e) => setPastDueText(e.target.value)}
-                />
-              </Field>
-            </div>
+            <Field label="Past due carried in ($)" hint="Optional. Adds to this invoice total.">
+              <input
+                className={inputClass}
+                type="number"
+                min={0}
+                step="0.01"
+                placeholder="0.00"
+                value={pastDueText}
+                onChange={(e) => setPastDueText(e.target.value)}
+              />
+            </Field>
           </Card>
 
           <Card className="space-y-3">
-            <h2 className="text-xl">Weeks and discounts</h2>
+            <h2 className="text-xl">Due dates and discounts</h2>
             <ul className="space-y-3">
-              {weekStarts.map((ws) => {
+              {weekStarts.map((ws, idx) => {
                 const d = drafts[ws] ?? emptyDraft;
+                const weekDueIso = addDays(dueDate || todayIso(), idx * 7);
                 const weekDisc =
                   STANDARD_DISCOUNTS.reduce((s, sd) => s + (d[sd.kind] ? sd.cents : 0), 0) +
                   (d.other && Number(d.otherText) > 0 ? Math.round(Number(d.otherText) * 100) : 0);
@@ -426,7 +606,7 @@ export function NewInvoicePage({ initialResidentId }: { initialResidentId?: numb
                     <div className="flex items-start justify-between gap-3">
                       <div>
                         <p className="text-sm font-semibold">
-                          {formatShortDate(ws)} – {formatShortDate(addDays(ws, 6))}
+                          Due {formatWeekdayDate(weekDueIso)}
                         </p>
                         <p className="text-xs text-muted">
                           Rate {formatMoney(rateCents)}
@@ -540,6 +720,7 @@ export function InvoiceDetailPage({ id }: { id: number }) {
     addInvoicePayment,
     removeInvoicePayment,
     setInvoiceStatus,
+    setInvoiceRecordsOnly,
     setInvoiceUnableNote,
     setInvoicePastDue,
   } = useStore();
@@ -551,6 +732,7 @@ export function InvoiceDetailPage({ id }: { id: number }) {
   const [signErr, setSignErr] = useState<string | null>(null);
 
   const [payAmount, setPayAmount] = useState('');
+  const [payDate, setPayDate] = useState(() => todayIso());
   const [payMethod, setPayMethod] = useState('Square');
   const [payNote, setPayNote] = useState('');
   const [proofUrl, setProofUrl] = useState<string | null>(null);
@@ -603,14 +785,20 @@ export function InvoiceDetailPage({ id }: { id: number }) {
       setPayErr('Enter an amount greater than $0.');
       return;
     }
+    if (!payDate) {
+      setPayErr('Enter the payment date.');
+      return;
+    }
     addInvoicePayment(inv!.id, {
       amountCents: cents,
       method: payMethod,
+      paidDate: payDate,
       note: payNote,
       proofDataUrl: proofUrl,
       proofName,
     });
     setPayAmount('');
+    setPayDate(todayIso());
     setPayNote('');
     setProofUrl(null);
     setProofName(null);
@@ -630,6 +818,13 @@ export function InvoiceDetailPage({ id }: { id: number }) {
           <>
             <Button tone="quiet" size="sm" onClick={() => setPastDueOpen((v) => !v)}>
               Edit past due
+            </Button>
+            <Button
+              tone="quiet"
+              size="sm"
+              onClick={() => setInvoiceRecordsOnly(inv.id, !inv.recordsOnly)}
+            >
+              {inv.recordsOnly ? 'Include in ledger' : 'Mark records only'}
             </Button>
             {inv.status !== 'carried' ? (
               <Button tone="quiet" size="sm" onClick={() => setInvoiceStatus(inv.id, 'carried')}>
@@ -689,7 +884,7 @@ export function InvoiceDetailPage({ id }: { id: number }) {
         </Card>
       ) : null}
 
-      {isAdmin && resident && !closed ? (
+      {isAdmin && resident && !closed && !inv.recordsOnly ? (
         <ShareInviteCard code={resident.claimCode} next={`/invoices/${inv.id}`} label="Share invoice" />
       ) : null}
 
@@ -711,6 +906,18 @@ export function InvoiceDetailPage({ id }: { id: number }) {
           </div>
         </div>
 
+        {inv.recordsOnly ? (
+          <div className="mt-4 rounded-md border border-accent-deep/40 bg-accent-soft px-3.5 py-2.5 text-sm text-accent-ink">
+            <p className="font-semibold uppercase tracking-wide text-xs">
+              For records only — do not deduct from ledger
+            </p>
+            <p className="mt-0.5 text-xs text-ink">
+              Already documented manually in the payment tracking sheet. Kept on file without
+              changing live resident balances or syncing to App payments.
+            </p>
+          </div>
+        ) : null}
+
         <div className="mt-4 grid gap-3 text-sm sm:grid-cols-2">
           <div>
             <p className="text-xs font-semibold tracking-wide text-muted uppercase">Bill to</p>
@@ -718,9 +925,11 @@ export function InvoiceDetailPage({ id }: { id: number }) {
             <p className="text-muted">Novak’s House {inv.houseNumber}</p>
           </div>
           <div className="sm:text-right">
-            <p className="text-xs font-semibold tracking-wide text-muted uppercase">Period</p>
-            <p className="mt-1 font-semibold">{inv.periodLabel}</p>
-            <p className="text-muted">Due {formatMediumDate(inv.dueDate)}</p>
+            <p className="text-xs font-semibold tracking-wide text-muted uppercase">Due date</p>
+            <p className="mt-1 font-semibold">Due {formatMediumDate(inv.dueDate)}</p>
+            <p className="text-muted">
+              {inv.weekStarts.length} {inv.weekStarts.length === 1 ? 'week' : 'weeks'}
+            </p>
           </div>
         </div>
 
@@ -734,11 +943,13 @@ export function InvoiceDetailPage({ id }: { id: number }) {
           <tbody className="divide-y divide-line">
             {inv.weekStarts.map((ws, idx) => {
               const weekDiscounts = inv.discounts.filter((d) => d.week === idx);
+              const lineDueDate =
+                inv.weekStarts.length === 1 && inv.dueDate ? inv.dueDate : addDays(ws, 4);
               return (
                 <React.Fragment key={ws}>
                   <tr>
                     <td className="py-2.5">
-                      Weekly rent ({formatShortDate(ws)} – {formatShortDate(addDays(ws, 6))})
+                      Weekly rent (due {formatMediumDate(lineDueDate)})
                     </td>
                     <td className="py-2.5 text-right tabular-nums">{formatMoney(inv.rateCents)}</td>
                   </tr>
@@ -778,7 +989,13 @@ export function InvoiceDetailPage({ id }: { id: number }) {
               <td
                 className={cn(
                   'pt-2 text-right font-display text-2xl tabular-nums',
-                  bal > 0 && !closed ? 'text-danger' : 'text-ok-deep'
+                  bal > 0 && !closed
+                    ? inv.recordsOnly
+                      ? 'text-ink'
+                      : invoiceRentUrgency(inv) === 'past_due'
+                        ? 'text-danger'
+                        : 'text-due'
+                    : 'text-ok-deep'
                 )}
               >
                 {formatMoney(bal)}
@@ -795,7 +1012,7 @@ export function InvoiceDetailPage({ id }: { id: number }) {
           </div>
         ) : null}
 
-        {bal > 0 && !closed ? (
+        {bal > 0 && !closed && !inv.recordsOnly ? (
           <div className="mt-5 border-t border-line pt-4">
             <p className="mb-3 text-xs font-semibold tracking-wide text-muted uppercase">How to pay</p>
             <SquarePayBlock amount={formatMoney(bal)} />
@@ -837,9 +1054,17 @@ export function InvoiceDetailPage({ id }: { id: number }) {
 
       {!closed ? (
         <Card className="no-print space-y-4">
-          <h2 className="text-xl">{isAdmin ? 'Record a payment' : 'Upload a payment receipt'}</h2>
+          <div>
+            <h2 className="text-xl">{isAdmin ? 'Record a payment' : 'Upload a payment receipt'}</h2>
+            {inv.recordsOnly ? (
+              <p className="mt-1 text-xs text-muted">
+                For records only — payments saved here stay on this invoice and will not deduct from
+                live balances or sync to App payments.
+              </p>
+            ) : null}
+          </div>
           <form onSubmit={handleAddPayment} className="space-y-3">
-            <div className="grid gap-3 sm:grid-cols-2">
+            <div className="grid gap-3 sm:grid-cols-3">
               <Field label="Amount ($)">
                 <input
                   className={inputClass}
@@ -849,6 +1074,15 @@ export function InvoiceDetailPage({ id }: { id: number }) {
                   placeholder={(bal / 100).toFixed(2)}
                   value={payAmount}
                   onChange={(e) => setPayAmount(e.target.value)}
+                  required
+                />
+              </Field>
+              <Field label="Payment date">
+                <input
+                  className={inputClass}
+                  type="date"
+                  value={payDate}
+                  onChange={(e) => setPayDate(e.target.value)}
                   required
                 />
               </Field>
@@ -936,7 +1170,7 @@ export function InvoiceDetailPage({ id }: { id: number }) {
                     {formatMoney(p.amountCents)} · {p.method}
                   </p>
                   <p className="text-xs text-muted">
-                    {formatTimestamp(p.createdAt)} · recorded by {p.recordedBy}
+                    {p.paidDate ? formatMediumDate(p.paidDate) : formatTimestamp(p.createdAt)} · recorded by {p.recordedBy}
                   </p>
                   {p.note ? <p className="mt-1 text-sm">{p.note}</p> : null}
                   {p.proofDataUrl ? (
@@ -1062,6 +1296,7 @@ export function BackRentListPage() {
 export function BackRentDetailPage({ id }: { id: number }) {
   const { state, access, addBackRentPayment } = useStore();
   const [amount, setAmount] = useState('');
+  const [payDate, setPayDate] = useState(() => todayIso());
   const [method, setMethod] = useState('Square');
   const [note, setNote] = useState('');
   if (!access || access.kind !== 'admin') return <Banner tone="error">Only staff can view this page.</Banner>;
@@ -1103,16 +1338,20 @@ export function BackRentDetailPage({ id }: { id: number }) {
             onSubmit={(e) => {
               e.preventDefault();
               const c = Math.round(Number(amount) * 100);
-              if (c > 0) {
-                addBackRentPayment(inv.id, c, method, note);
+              if (c > 0 && payDate) {
+                addBackRentPayment(inv.id, c, method, note, payDate);
                 setAmount('');
+                setPayDate(todayIso());
                 setNote('');
               }
             }}
           >
-            <div className="grid gap-3 sm:grid-cols-2">
+            <div className="grid gap-3 sm:grid-cols-3">
               <Field label="Amount ($)">
                 <input className={inputClass} type="number" step="0.01" min={0} value={amount} onChange={(e) => setAmount(e.target.value)} required />
+              </Field>
+              <Field label="Payment date">
+                <input className={inputClass} type="date" value={payDate} onChange={(e) => setPayDate(e.target.value)} required />
               </Field>
               <Field label="Method">
                 <select className={inputClass} value={method} onChange={(e) => setMethod(e.target.value)}>
@@ -1135,7 +1374,10 @@ export function BackRentDetailPage({ id }: { id: number }) {
           <ul className="divide-y divide-line text-sm">
             {inv.payments.map((p) => (
               <li key={p.id} className="flex justify-between py-2">
-                <span>{p.method}{p.note ? ` · ${p.note}` : ''}</span>
+                <span>
+                  {p.paidDate ? `${formatMediumDate(p.paidDate)} · ` : ''}
+                  {p.method}{p.note ? ` · ${p.note}` : ''}
+                </span>
                 <span className="font-semibold tabular-nums">{formatMoney(p.amountCents)}</span>
               </li>
             ))}
@@ -1157,9 +1399,11 @@ export function MasterInvoicePage({ residentId }: { residentId: number }) {
   const list = state.invoices
     .filter((i) => i.residentId === residentId && i.status !== 'void')
     .sort((a, b) => a.dueDate.localeCompare(b.dueDate));
-  const totalBilled = list.reduce((s, i) => s + i.amountCents, 0);
-  const totalPaid = list.reduce((s, i) => s + i.paidCents, 0);
-  const totalDue = list.reduce((s, i) => s + invoiceBalance(i), 0);
+  const ledgerList = list.filter((i) => !i.recordsOnly);
+  const hasRecordsOnly = list.some((i) => i.recordsOnly);
+  const totalBilled = ledgerList.reduce((s, i) => s + i.amountCents, 0);
+  const totalPaid = ledgerList.reduce((s, i) => s + i.paidCents, 0);
+  const totalDue = ledgerList.reduce((s, i) => s + liveLedgerInvoiceBalance(i), 0);
 
   return (
     <div className="mx-auto max-w-3xl space-y-4">
@@ -1184,7 +1428,7 @@ export function MasterInvoicePage({ residentId }: { residentId: number }) {
           <thead>
             <tr className="border-b border-line text-left text-xs text-muted uppercase">
               <th className="py-2">Invoice</th>
-              <th className="py-2">Period</th>
+              <th className="py-2">Due date</th>
               <th className="py-2 text-right">Billed</th>
               <th className="py-2 text-right">Paid</th>
               <th className="py-2 text-right">Balance</th>
@@ -1192,12 +1436,21 @@ export function MasterInvoicePage({ residentId }: { residentId: number }) {
           </thead>
           <tbody className="divide-y divide-line">
             {list.map((i) => (
-              <tr key={i.id}>
-                <td className="py-2 font-medium">{i.number}</td>
-                <td className="py-2 text-muted">{i.periodLabel}</td>
+              <tr key={i.id} className={i.recordsOnly ? 'text-muted' : undefined}>
+                <td className="py-2 font-medium">
+                  {i.number}
+                  {i.recordsOnly ? (
+                    <span className="block text-[11px] font-semibold text-accent-ink">
+                      For records only · not in ledger
+                    </span>
+                  ) : null}
+                </td>
+                <td className="py-2 text-muted">{formatInvoiceDueLabel(i.dueDate, i.weekStarts.length)}</td>
                 <td className="py-2 text-right tabular-nums">{formatMoney(i.amountCents)}</td>
                 <td className="py-2 text-right tabular-nums text-ok-ink">{formatMoney(i.paidCents)}</td>
-                <td className="py-2 text-right tabular-nums font-semibold">{formatMoney(invoiceBalance(i))}</td>
+                <td className="py-2 text-right tabular-nums font-semibold">
+                  {i.recordsOnly ? '—' : formatMoney(liveLedgerInvoiceBalance(i))}
+                </td>
               </tr>
             ))}
           </tbody>
@@ -1210,6 +1463,12 @@ export function MasterInvoicePage({ residentId }: { residentId: number }) {
             </tr>
           </tfoot>
         </table>
+        {hasRecordsOnly ? (
+          <p className="text-xs text-muted">
+            Invoices marked &ldquo;For records only — do not deduct from ledger&rdquo; are shown for
+            reference and excluded from the master balance total.
+          </p>
+        ) : null}
       </Card>
     </div>
   );

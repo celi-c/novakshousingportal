@@ -53,6 +53,10 @@ export function mondayOf(iso: string = todayIso()): string {
   return toIso(d);
 }
 
+export function fridayOf(iso: string = todayIso()): string {
+  return addDays(mondayOf(iso), 4);
+}
+
 export function formatShortDate(iso: string): string {
   if (!iso || !/^\d{4}-\d{2}-\d{2}/.test(iso)) return '';
   return parseIso(iso.slice(0, 10)).toLocaleDateString('en-US', {
@@ -107,6 +111,12 @@ export function formatWeekRange(mondayIso: string): string {
     return `${a.toLocaleDateString('en-US', { month: 'short' })} ${a.getDate()} – ${b.getDate()}, ${b.getFullYear()}`;
   }
   return `${formatShortDate(mondayIso)} – ${formatMediumDate(sun)}`;
+}
+
+export function formatInvoiceDueLabel(dueDate: string, weekCount = 1): string {
+  const formatted = formatMediumDate(dueDate);
+  const base = formatted ? `Due ${formatted}` : 'No due date';
+  return weekCount > 1 ? `${base} (${weekCount} weeks)` : base;
 }
 
 export function formatMonth(ym: string, style: 'long' | 'short' = 'long'): string {
@@ -172,15 +182,40 @@ export function invoiceBalance(inv: Pick<Invoice, 'amountCents' | 'paidCents' | 
   return Math.max(0, inv.amountCents - Math.max(0, inv.paidCents));
 }
 
-export function isInvoiceOverdue(inv: Pick<Invoice, 'status' | 'dueDate' | 'amountCents' | 'paidCents'>, today = todayIso()): boolean {
+export function liveLedgerInvoiceBalance(
+  inv: Pick<Invoice, 'amountCents' | 'paidCents' | 'status' | 'recordsOnly'>
+): number {
+  if (inv.recordsOnly) return 0;
+  return invoiceBalance(inv);
+}
+
+export function isInvoiceOverdue(
+  inv: Pick<Invoice, 'status' | 'dueDate' | 'amountCents' | 'paidCents' | 'recordsOnly'>,
+  today = todayIso()
+): boolean {
+  if (inv.recordsOnly) return false;
   if (inv.status === 'paid' || inv.status === 'void' || inv.status === 'carried') return false;
   if (!inv.dueDate || !/^\d{4}-\d{2}-\d{2}$/.test(inv.dueDate)) return false;
   return inv.dueDate < today && invoiceBalance(inv) > 0;
 }
 
-export function effectiveInvoiceStatus(inv: Pick<Invoice, 'status' | 'dueDate' | 'amountCents' | 'paidCents'>, today = todayIso()): InvoiceStatus {
+export function effectiveInvoiceStatus(
+  inv: Pick<Invoice, 'status' | 'dueDate' | 'amountCents' | 'paidCents' | 'recordsOnly'>,
+  today = todayIso()
+): InvoiceStatus {
   if (inv.status === 'overdue' || isInvoiceOverdue(inv, today)) return 'overdue';
   return inv.status;
+}
+
+export type RentUrgency = 'paid' | 'due_friday' | 'past_due';
+
+export function invoiceRentUrgency(
+  inv: Pick<Invoice, 'status' | 'dueDate' | 'amountCents' | 'paidCents' | 'recordsOnly'>,
+  today = todayIso()
+): RentUrgency {
+  if (inv.recordsOnly || liveLedgerInvoiceBalance(inv) <= 0) return 'paid';
+  if (inv.status === 'overdue' || isInvoiceOverdue(inv, today)) return 'past_due';
+  return 'due_friday';
 }
 
 export function pluralize(n: number, one: string, many: string): string {

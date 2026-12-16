@@ -2,7 +2,9 @@ import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import type { User } from 'firebase/auth';
 import {
   AlertCircle,
+  Check,
   CheckCircle2,
+  Copy,
   ExternalLink,
   FileSpreadsheet,
   FolderOpen,
@@ -42,6 +44,7 @@ import {
 } from '../lib/googleAuth';
 import { Link, navigate } from '../lib/router';
 import {
+  APP_PAYMENTS_DEDUPE_APPS_SCRIPT,
   GoogleAuthExpiredError,
   appendSheetRows,
   buildPendingAppPayments,
@@ -137,6 +140,7 @@ export function SheetsSyncPage() {
   const [statusBanner, setStatusBanner] = useState<{ tone: 'ok' | 'warn' | 'error'; text: string } | null>(null);
   const [confirmAction, setConfirmAction] = useState<ConfirmAction | null>(null);
   const [isWriting, setIsWriting] = useState(false);
+  const [copiedScript, setCopiedScript] = useState(false);
 
   useEffect(() => {
     const existing = getGoogleAccessToken();
@@ -294,7 +298,7 @@ export function SheetsSyncPage() {
       setAppPaymentsTab(candidate);
       updateSheetSyncConfig({ appPaymentsTab: candidate });
       try {
-        const grid = await getSheetValues(accessToken, meta.spreadsheetId, candidate, 'A1:H500');
+        const grid = await getSheetValues(accessToken, meta.spreadsheetId, candidate, 'A:H');
         setAppPaymentsHasHeader(grid.length > 0 && (grid[0]?.[0] || '').trim() !== '');
         const parsed = inspectSheetGrid(grid, { tabName: candidate });
         if (parsed.kind === 'app_payments') {
@@ -453,8 +457,39 @@ export function SheetsSyncPage() {
 
     try {
       if (confirmAction.kind === 'append_payments') {
+        // Re-check live keys in the sheet right before appending to prevent race-condition duplicates
+        const liveGrid = await getSheetValues(
+          token,
+          confirmAction.spreadsheetId,
+          confirmAction.tabTitle,
+          'A:H'
+        ).catch(() => [] as string[][]);
+        const liveHasHeader =
+          liveGrid.length > 0 ? (liveGrid[0]?.[0] || '').trim() !== '' : confirmAction.hasHeader;
+        const liveParsed = inspectSheetGrid(liveGrid, { tabName: confirmAction.tabTitle });
+        const liveKeys =
+          liveParsed.kind === 'app_payments' ? liveParsed.existingKeys : new Set<string>();
+
+        const alreadyPresent = confirmAction.rows.filter((r) => liveKeys.has(r.key));
+        const toUpload = confirmAction.rows.filter((r) => !liveKeys.has(r.key));
+
+        if (alreadyPresent.length > 0) {
+          const dupKeys = alreadyPresent.map((r) => r.key);
+          markPaymentsSyncedToSheet(dupKeys);
+          setExistingPaymentKeys((prev) => new Set([...prev, ...dupKeys]));
+        }
+
+        if (toUpload.length === 0) {
+          setStatusBanner({
+            tone: 'ok',
+            text: `All ${confirmAction.rows.length} payment(s) were already in "${confirmAction.tabTitle}", so no duplicates were added.`,
+          });
+          setConfirmAction(null);
+          return;
+        }
+
         const rowsToAppend: (string | number)[][] = [];
-        if (!confirmAction.hasHeader) {
+        if (!liveHasHeader) {
           rowsToAppend.push([
             'Date',
             'Resident',
@@ -466,7 +501,7 @@ export function SheetsSyncPage() {
             'Key',
           ]);
         }
-        for (const p of confirmAction.rows) {
+        for (const p of toUpload) {
           rowsToAppend.push([
             p.date,
             p.residentName,
@@ -484,12 +519,16 @@ export function SheetsSyncPage() {
           confirmAction.tabTitle,
           rowsToAppend
         );
-        const addedKeys = confirmAction.rows.map((r) => r.key);
+        const addedKeys = toUpload.map((r) => r.key);
         markPaymentsSyncedToSheet(addedKeys);
         setExistingPaymentKeys((prev) => new Set([...prev, ...addedKeys]));
         setStatusBanner({
           tone: 'ok',
-          text: `Appended ${confirmAction.rows.length} payment row(s) to "${confirmAction.tabTitle}" in ${confirmAction.spreadsheetName}.`,
+          text: `Appended ${toUpload.length} payment row(s) to "${confirmAction.tabTitle}" in ${confirmAction.spreadsheetName}${
+            alreadyPresent.length > 0
+              ? ` (skipped ${alreadyPresent.length} already in sheet)`
+              : ''
+          }.`,
         });
       } else if (confirmAction.kind === 'update_ledger_cells') {
         await updateSheetCellsBatch(
@@ -953,6 +992,34 @@ export function SheetsSyncPage() {
                     append invoice payments.
                   </p>
                 )}
+
+                <details className="rounded-md border border-line bg-page p-3 text-xs">
+                  <summary className="cursor-pointer font-semibold text-ink">
+                    Google Sheets duplicate-guard Apps Script
+                  </summary>
+                  <div className="mt-2.5 space-y-2 text-muted">
+                    <p>
+                      Paste this script into <span className="font-semibold text-ink">Extensions → Apps Script</span>{' '}
+                      in your Google Sheet, save, reload the sheet, and click{' '}
+                      <span className="font-semibold text-ink">Novak House → Enable auto duplicate guard</span>.
+                    </p>
+                    <div className="flex flex-wrap gap-2">
+                      <Button
+                        type="button"
+                        size="sm"
+                        tone="quiet"
+                        onClick={() => {
+                          void navigator.clipboard.writeText(APP_PAYMENTS_DEDUPE_APPS_SCRIPT);
+                          setCopiedScript(true);
+                          window.setTimeout(() => setCopiedScript(false), 2500);
+                        }}
+                      >
+                        {copiedScript ? <Check className="size-3.5" /> : <Copy className="size-3.5" />}
+                        {copiedScript ? 'Copied script' : 'Copy Apps Script'}
+                      </Button>
+                    </div>
+                  </div>
+                </details>
               </Card>
             </div>
           ) : null}

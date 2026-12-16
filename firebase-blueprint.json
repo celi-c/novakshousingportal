@@ -124,6 +124,7 @@
         "amountCents": { "type": "number" },
         "paidCents": { "type": "number" },
         "status": { "type": "string", "enum": ["open", "signed", "partial", "overdue", "paid", "carried", "void"] },
+        "recordsOnly": { "type": "boolean", "description": "When true, invoice is for records only and does not deduct from or affect the live ledger." },
         "createdAt": { "type": "string", "maxLength": 64 }
       },
       "required": ["id", "number", "residentId", "houseNumber", "amountCents", "paidCents", "status"]

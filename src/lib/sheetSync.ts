@@ -620,6 +620,7 @@ export function buildPendingAppPayments(
   const pending: PendingAppPaymentRow[] = [];
 
   for (const inv of invoices) {
+    if (inv.recordsOnly) continue;
     const houseInfo = HOUSES.find((h) => h.id === inv.houseNumber);
     const houseLabel = houseInfo ? `House ${houseInfo.id} (${houseInfo.street})` : `House ${inv.houseNumber}`;
     for (const p of inv.payments) {
@@ -627,7 +628,7 @@ export function buildPendingAppPayments(
       if (seen.has(key)) continue;
       pending.push({
         key,
-        date: p.createdAt.slice(0, 10),
+        date: p.paidDate || p.createdAt.slice(0, 10),
         residentName: inv.residentName,
         houseLabel,
         amountDollars: (p.amountCents / 100).toFixed(2),
@@ -641,3 +642,159 @@ export function buildPendingAppPayments(
 
   return pending.sort((a, b) => a.date.localeCompare(b.date));
 }
+
+export const APP_PAYMENTS_DEDUPE_APPS_SCRIPT = `/**
+ * Novak House — Prevent Duplicate Payments in "App payments"
+ * Setup:
+ * 1. Open your Payment Tracking Google Sheet.
+ * 2. Go to Extensions -> Apps Script, replace any starter code with this script, and Save.
+ * 3. Reload the Google Sheet, then click menu:
+ *    Novak House -> Enable auto duplicate guard
+ */
+
+var APP_PAYMENTS_TAB_NAME = 'App payments';
+
+function onOpen() {
+  SpreadsheetApp.getUi()
+    .createMenu('Novak House')
+    .addItem('Remove duplicate payments now', 'dedupeAppPaymentsManual')
+    .addItem('Enable auto duplicate guard', 'installDuplicateGuardTrigger')
+    .addToUi();
+}
+
+function installDuplicateGuardTrigger() {
+  var ss = SpreadsheetApp.getActiveSpreadsheet();
+  var triggers = ScriptApp.getProjectTriggers();
+  for (var i = 0; i < triggers.length; i++) {
+    if (triggers[i].getHandlerFunction() === 'onSheetChangeGuard') {
+      ScriptApp.deleteTrigger(triggers[i]);
+    }
+  }
+  ScriptApp.newTrigger('onSheetChangeGuard')
+    .forSpreadsheet(ss)
+    .onChange()
+    .create();
+
+  SpreadsheetApp.getUi().alert(
+    'Auto duplicate guard is enabled. Any duplicate payment uploaded to "' +
+      APP_PAYMENTS_TAB_NAME +
+      '" will be automatically removed.'
+  );
+}
+
+// Fires automatically when the app appends rows via the Sheets API
+function onSheetChangeGuard(e) {
+  dedupeAppPayments(false);
+}
+
+// Fires immediately when someone pastes or edits rows in the sheet
+function onEdit(e) {
+  if (!e || !e.range) return;
+  var sheet = e.range.getSheet();
+  if (sheet.getName().trim().toLowerCase() !== APP_PAYMENTS_TAB_NAME.toLowerCase()) return;
+  dedupeAppPayments(true);
+}
+
+function dedupeAppPaymentsManual() {
+  var removed = dedupeAppPayments(false);
+  SpreadsheetApp.getUi().alert(
+    removed === 0
+      ? 'No duplicate payments found.'
+      : 'Removed ' + removed + ' duplicate payment row(s).'
+  );
+}
+
+function findAppPaymentsSheet_(ss) {
+  var sheets = ss.getSheets();
+  for (var i = 0; i < sheets.length; i++) {
+    if (sheets[i].getName().trim().toLowerCase() === APP_PAYMENTS_TAB_NAME.toLowerCase()) {
+      return sheets[i];
+    }
+  }
+  return null;
+}
+
+function dedupeAppPayments(showToast) {
+  var lock = LockService.getDocumentLock();
+  if (!lock.tryLock(10000)) return 0;
+
+  try {
+    var ss = SpreadsheetApp.getActiveSpreadsheet();
+    var sheet = findAppPaymentsSheet_(ss);
+    if (!sheet) return 0;
+
+    var lastRow = sheet.getLastRow();
+    var lastCol = sheet.getLastColumn();
+    if (lastRow < 2 || lastCol < 1) return 0;
+
+    var values = sheet.getRange(1, 1, lastRow, lastCol).getDisplayValues();
+    var headers = values[0].map(function (h) {
+      return String(h || '').trim().toLowerCase();
+    });
+
+    var keyCol = headers.indexOf('key');
+    var dateCol = headers.indexOf('date');
+    var resCol = headers.indexOf('resident');
+    var amtCol = headers.indexOf('amount');
+    var methodCol = headers.indexOf('method');
+    var invCol = headers.indexOf('invoice');
+
+    // Default A:H layout: Date, Resident, House, Amount, Method, Received by, Invoice, Key
+    if (keyCol === -1 && lastCol >= 8) keyCol = 7;
+    if (dateCol === -1) dateCol = 0;
+    if (resCol === -1 && lastCol >= 2) resCol = 1;
+    if (amtCol === -1 && lastCol >= 4) amtCol = 3;
+    if (methodCol === -1 && lastCol >= 5) methodCol = 4;
+    if (invCol === -1 && lastCol >= 7) invCol = 6;
+
+    var seenKeys = {};
+    var seenComposites = {};
+    var rowsToDelete = [];
+
+    for (var r = 1; r < values.length; r++) {
+      var row = values[r];
+      var key = keyCol >= 0 ? String(row[keyCol] || '').trim() : '';
+
+      if (key) {
+        if (seenKeys[key]) {
+          rowsToDelete.push(r + 1); // 1-indexed sheet row
+          continue;
+        }
+        seenKeys[key] = true;
+      } else {
+        var d = dateCol >= 0 ? String(row[dateCol] || '').trim().toLowerCase() : '';
+        var res = resCol >= 0 ? String(row[resCol] || '').trim().toLowerCase() : '';
+        var amt = amtCol >= 0 ? String(row[amtCol] || '').trim().replace(/[$,\\s]/g, '') : '';
+        var mth = methodCol >= 0 ? String(row[methodCol] || '').trim().toLowerCase() : '';
+        var inv = invCol >= 0 ? String(row[invCol] || '').trim().toLowerCase() : '';
+
+        if (!res && !amt) continue;
+
+        var composite = [d, res, amt, mth, inv].join('|');
+        if (seenComposites[composite]) {
+          rowsToDelete.push(r + 1);
+          continue;
+        }
+        seenComposites[composite] = true;
+      }
+    }
+
+    // Delete bottom-up so row numbers do not shift
+    for (var i = rowsToDelete.length - 1; i >= 0; i--) {
+      sheet.deleteRow(rowsToDelete[i]);
+    }
+
+    if (showToast && rowsToDelete.length > 0) {
+      ss.toast(
+        'Removed ' + rowsToDelete.length + ' duplicate payment row(s).',
+        'Novak House Duplicate Guard',
+        5
+      );
+    }
+
+    return rowsToDelete.length;
+  } finally {
+    lock.releaseLock();
+  }
+}`;
+
