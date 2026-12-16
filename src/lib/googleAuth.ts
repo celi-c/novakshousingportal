@@ -16,6 +16,11 @@ export const SCOPES = [
 const app = getApps().length > 0 ? getApp() : initializeApp(firebaseConfig);
 const auth = getAuth(app);
 
+const basicProvider = new GoogleAuthProvider();
+basicProvider.setCustomParameters({
+  prompt: 'select_account',
+});
+
 const provider = new GoogleAuthProvider();
 for (const scope of SCOPES) {
   provider.addScope(scope);
@@ -46,6 +51,21 @@ export function initGoogleAuth(
       onAuthFailure?.();
     }
   });
+}
+
+/**
+ * Signs a staff member or resident into the portal using only their Google identity
+ * (email/name) without requesting Google Drive or Google Sheets scopes.
+ */
+export async function googleSignInBasic(): Promise<{ user: User }> {
+  try {
+    isSigningIn = true;
+    cachedAccessToken = null;
+    const result = await signInWithPopup(auth, basicProvider);
+    return { user: result.user };
+  } finally {
+    isSigningIn = false;
+  }
 }
 
 export async function googleSignIn(): Promise<{ user: User; accessToken: string }> {

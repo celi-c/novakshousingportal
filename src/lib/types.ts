@@ -60,6 +60,7 @@ export type Access =
 
 export interface Resident {
   id: number;
+  clientNumber: number;
   displayName: string;
   pronoun: Pronoun;
   houseNumber: number;
@@ -175,6 +176,7 @@ export interface LedgerMonth {
 export interface FormerResident {
   id: number;
   residentId: number | null;
+  clientNumber?: number | null;
   name: string;
   houseNumber: number;
   moveInDate: string;
@@ -412,11 +414,22 @@ export interface SheetSyncConfig {
   syncedPaymentKeys: string[];
 }
 
+export type StaffSignupMode = 'house_key' | 'open_up_to_limit' | 'coordinator_only';
+
+export interface AccountPolicy {
+  houseKey: string;
+  staffSignupMode: StaffSignupMode;
+  maxAccounts: number;
+  staffDomain?: string;
+}
+
 export interface AppState {
   version: number;
   nextId: number;
   accounts: Account[];
   currentAccountId: number | null;
+  accountPolicy?: AccountPolicy;
+  seededFromBackupAt?: string | null;
   bedCounts: Record<number, number>; // house -> total beds
   residents: Resident[];
   formerResidents: FormerResident[];
@@ -436,4 +449,5 @@ export interface AppState {
   auditLog: AuditEntry[];
   sheetSync?: SheetSyncConfig;
 }
+
 

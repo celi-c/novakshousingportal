@@ -20,6 +20,7 @@ export function createSeedState(): AppState {
   const residents: AppState['residents'] = [
     {
       id: 1,
+      clientNumber: 1,
       displayName: 'Marcus Reid',
       pronoun: 'he',
       houseNumber: 1,
@@ -32,6 +33,7 @@ export function createSeedState(): AppState {
     },
     {
       id: 2,
+      clientNumber: 2,
       displayName: 'Eli Navarro',
       pronoun: 'he',
       houseNumber: 1,
@@ -44,6 +46,7 @@ export function createSeedState(): AppState {
     },
     {
       id: 3,
+      clientNumber: 3,
       displayName: 'Tyler Dawson',
       pronoun: 'he',
       houseNumber: 1,
@@ -56,6 +59,7 @@ export function createSeedState(): AppState {
     },
     {
       id: 4,
+      clientNumber: 4,
       displayName: 'Jordan Morales',
       pronoun: 'they',
       houseNumber: 2,
@@ -68,6 +72,7 @@ export function createSeedState(): AppState {
     },
     {
       id: 5,
+      clientNumber: 5,
       displayName: 'Noah Callahan',
       pronoun: 'he',
       houseNumber: 2,
@@ -80,6 +85,7 @@ export function createSeedState(): AppState {
     },
     {
       id: 6,
+      clientNumber: 6,
       displayName: 'Owen Gallagher',
       pronoun: 'he',
       houseNumber: 3,
@@ -92,6 +98,7 @@ export function createSeedState(): AppState {
     },
     {
       id: 7,
+      clientNumber: 7,
       displayName: 'Samira Patel',
       pronoun: 'she',
       houseNumber: 4,
@@ -104,6 +111,7 @@ export function createSeedState(): AppState {
     },
     {
       id: 8,
+      clientNumber: 8,
       displayName: 'Claire Bennett',
       pronoun: 'she',
       houseNumber: 4,
@@ -116,6 +124,7 @@ export function createSeedState(): AppState {
     },
     {
       id: 9,
+      clientNumber: 9,
       displayName: 'Maya Donovan',
       pronoun: 'she',
       houseNumber: 4,
@@ -128,6 +137,7 @@ export function createSeedState(): AppState {
     },
     {
       id: 10,
+      clientNumber: 10,
       displayName: 'Caleb Foster',
       pronoun: 'he',
       houseNumber: 5,
@@ -140,6 +150,7 @@ export function createSeedState(): AppState {
     },
     {
       id: 11,
+      clientNumber: 11,
       displayName: 'Isaac Turner',
       pronoun: 'he',
       houseNumber: 6,
@@ -564,6 +575,7 @@ export function createSeedState(): AppState {
     {
       id: 1,
       residentId: null,
+      clientNumber: null,
       name: 'Kevin Holloway',
       houseNumber: 1,
       moveInDate: addDays(today, -180),
@@ -584,6 +596,7 @@ export function createSeedState(): AppState {
     {
       id: 2,
       residentId: null,
+      clientNumber: null,
       name: 'Brittany Shaw',
       houseNumber: 4,
       moveInDate: addDays(today, -210),

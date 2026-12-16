@@ -1,0 +1,392 @@
+{
+  "entities": {
+    "WorkspaceSecret": {
+      "title": "WorkspaceSecret",
+      "description": "Coordinator-held House Key document used to authorize staff registration.",
+      "type": "object",
+      "properties": {
+        "key": { "type": "string", "minLength": 4, "maxLength": 64 },
+        "updatedAt": { "type": "string", "maxLength": 64 },
+        "updatedBy": { "type": "string", "maxLength": 120 }
+      },
+      "required": ["key", "updatedAt", "updatedBy"]
+    },
+    "WorkspaceConfig": {
+      "title": "WorkspaceConfig",
+      "description": "Global portal policy, bed counts per house, sheet sync metadata, and backup seed markers.",
+      "type": "object",
+      "properties": {
+        "version": { "type": "number" },
+        "nextId": { "type": "number" },
+        "maxAccounts": { "type": "number" },
+        "allowHouseKeyStaffSignup": { "type": "boolean" },
+        "seededFromBackupAt": { "type": "string", "maxLength": 64 },
+        "bedCounts": { "type": "object" },
+        "sheetSync": { "type": "object" }
+      },
+      "required": ["version", "nextId", "maxAccounts"]
+    },
+    "UidRole": {
+      "title": "UidRole",
+      "description": "Maps a Firebase Auth UID to an active role, house scope, or resident ID.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "maxLength": 128 },
+        "accountId": { "type": "number" },
+        "email": { "type": "string", "format": "email", "maxLength": 200 },
+        "role": { "type": "string", "enum": ["Housing coordinator", "House manager", "Resident"] },
+        "houseNumber": { "type": "number" },
+        "ownHouse": { "type": "number" },
+        "residentId": { "type": "number" },
+        "status": { "type": "string", "enum": ["active", "disabled"] },
+        "houseKeyInput": { "type": "string", "maxLength": 64 },
+        "claimCodeInput": { "type": "string", "maxLength": 32 },
+        "createdAt": { "type": "string", "maxLength": 64 }
+      },
+      "required": ["uid", "email", "role", "status"]
+    },
+    "AccountInvite": {
+      "title": "AccountInvite",
+      "description": "Pre-authorized staff or resident invite keyed by lowercased email.",
+      "type": "object",
+      "properties": {
+        "accountId": { "type": "number" },
+        "email": { "type": "string", "format": "email", "maxLength": 200 },
+        "role": { "type": "string", "enum": ["Housing coordinator", "House manager", "Resident"] },
+        "houseNumber": { "type": "number" },
+        "ownHouse": { "type": "number" },
+        "residentId": { "type": "number" },
+        "status": { "type": "string", "enum": ["active", "disabled"] }
+      },
+      "required": ["accountId", "email", "role", "status"]
+    },
+    "ResidentCode": {
+      "title": "ResidentCode",
+      "description": "Verification record mapping an active resident claim code to a resident ID.",
+      "type": "object",
+      "properties": {
+        "code": { "type": "string", "minLength": 4, "maxLength": 32 },
+        "residentId": { "type": "number" },
+        "houseNumber": { "type": "number" },
+        "active": { "type": "boolean" }
+      },
+      "required": ["code", "residentId", "houseNumber", "active"]
+    },
+    "Account": {
+      "title": "Account",
+      "description": "Staff or resident portal login account.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "number" },
+        "uid": { "type": "string", "maxLength": 128 },
+        "name": { "type": "string", "minLength": 1, "maxLength": 140 },
+        "email": { "type": "string", "format": "email", "maxLength": 200 },
+        "role": { "type": "string", "enum": ["Housing coordinator", "House manager", "Resident"] },
+        "staffTitle": { "type": "string", "enum": ["Housing coordinator", "House manager"] },
+        "houseNumber": { "type": "number" },
+        "ownHouse": { "type": "number" },
+        "residentId": { "type": "number" },
+        "status": { "type": "string", "enum": ["active", "disabled"] },
+        "createdAt": { "type": "string", "maxLength": 64 }
+      },
+      "required": ["id", "name", "email", "role", "status", "createdAt"]
+    },
+    "Resident": {
+      "title": "Resident",
+      "description": "Resident housing profile, master client index number, and rent rate.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "number" },
+        "clientNumber": { "type": "number", "description": "Sequential master list number matching Payment Tracking 2027 (No.)" },
+        "displayName": { "type": "string", "minLength": 1, "maxLength": 140 },
+        "pronoun": { "type": "string", "enum": ["she", "he", "they"] },
+        "houseNumber": { "type": "number" },
+        "weeklyRentCents": { "type": "number" },
+        "moveInDate": { "type": "string", "maxLength": 32 },
+        "status": { "type": "string", "enum": ["active", "moved_out"] },
+        "claimCode": { "type": "string", "maxLength": 32 },
+        "notes": { "type": "string", "maxLength": 2000 },
+        "createdAt": { "type": "string", "maxLength": 64 }
+      },
+      "required": ["id", "clientNumber", "displayName", "houseNumber", "weeklyRentCents", "status", "createdAt"]
+    },
+    "Invoice": {
+      "title": "Invoice",
+      "description": "Weekly or multi-week resident rent invoice and payment history.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "number" },
+        "number": { "type": "string", "maxLength": 64 },
+        "residentId": { "type": "number" },
+        "residentName": { "type": "string", "maxLength": 140 },
+        "houseNumber": { "type": "number" },
+        "dueDate": { "type": "string", "maxLength": 32 },
+        "amountCents": { "type": "number" },
+        "paidCents": { "type": "number" },
+        "status": { "type": "string", "enum": ["open", "signed", "partial", "overdue", "paid", "carried", "void"] },
+        "createdAt": { "type": "string", "maxLength": 64 }
+      },
+      "required": ["id", "number", "residentId", "houseNumber", "amountCents", "paidCents", "status"]
+    },
+    "LedgerMonth": {
+      "title": "LedgerMonth",
+      "description": "Monthly rent ledger grid containing Friday columns and resident bed rows.",
+      "type": "object",
+      "properties": {
+        "month": { "type": "string", "pattern": "^\\d{4}-\\d{2}$", "maxLength": 16 },
+        "fridays": { "type": "array" },
+        "rows": { "type": "array" }
+      },
+      "required": ["month", "fridays", "rows"]
+    },
+    "MeetingList": {
+      "title": "MeetingList",
+      "description": "Weekly 12-step recovery meeting log for a resident.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "number" },
+        "residentId": { "type": "number" },
+        "houseNumber": { "type": "number" },
+        "weekStart": { "type": "string", "maxLength": 32 },
+        "requiredCount": { "type": "number" },
+        "status": { "type": "string", "enum": ["open", "submitted"] }
+      },
+      "required": ["id", "residentId", "houseNumber", "weekStart", "status"]
+    },
+    "BehavioralContract": {
+      "title": "BehavioralContract",
+      "description": "Resident behavioral expectations agreement and signature.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "number" },
+        "number": { "type": "string", "maxLength": 64 },
+        "residentId": { "type": "number" },
+        "houseNumber": { "type": "number" },
+        "status": { "type": "string", "enum": ["open", "signed", "void"] }
+      },
+      "required": ["id", "number", "residentId", "houseNumber", "status"]
+    },
+    "HouseMinutes": {
+      "title": "HouseMinutes",
+      "description": "Weekly house meeting minutes and resident check-ins.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "number" },
+        "houseNumber": { "type": "number" },
+        "weekStart": { "type": "string", "maxLength": 32 }
+      },
+      "required": ["id", "houseNumber", "weekStart"]
+    },
+    "WelcomeLetter": {
+      "title": "WelcomeLetter",
+      "description": "Signed resident welcome letter and emergency contacts.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "number" },
+        "number": { "type": "string", "maxLength": 64 },
+        "residentId": { "type": "number" },
+        "houseNumber": { "type": "number" },
+        "status": { "type": "string", "enum": ["open", "signed", "void"] }
+      },
+      "required": ["id", "number", "residentId", "houseNumber", "status"]
+    },
+    "VisitorRequest": {
+      "title": "VisitorRequest",
+      "description": "Resident guest visit request and staff approval status.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "number" },
+        "residentId": { "type": "number" },
+        "houseNumber": { "type": "number" },
+        "guestName": { "type": "string", "maxLength": 140 },
+        "status": { "type": "string", "enum": ["pending", "approved", "denied", "done", "discharged"] }
+      },
+      "required": ["id", "residentId", "houseNumber", "guestName", "status"]
+    },
+    "SavedGuest": {
+      "title": "SavedGuest",
+      "description": "Resident's saved frequent visitor contact details.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "number" },
+        "residentId": { "type": "number" },
+        "guestName": { "type": "string", "maxLength": 140 }
+      },
+      "required": ["id", "residentId", "guestName"]
+    },
+    "FormerResident": {
+      "title": "FormerResident",
+      "description": "Discharged resident record and owed balance.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "number" },
+        "residentId": { "type": "number" },
+        "clientNumber": { "type": "number", "description": "Master list client number linked from Resident" },
+        "name": { "type": "string", "maxLength": 140 },
+        "houseNumber": { "type": "number" }
+      },
+      "required": ["id", "name", "houseNumber"]
+    },
+    "BackRentInvoice": {
+      "title": "BackRentInvoice",
+      "description": "Balance invoice generated for a moved-out resident.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "number" },
+        "number": { "type": "string", "maxLength": 64 },
+        "formerEntryId": { "type": "number" },
+        "houseNumber": { "type": "number" }
+      },
+      "required": ["id", "number", "formerEntryId", "houseNumber"]
+    },
+    "WaitlistPerson": {
+      "title": "WaitlistPerson",
+      "description": "Prospective resident applicant waiting for bed placement.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "number" },
+        "name": { "type": "string", "maxLength": 140 },
+        "status": { "type": "string", "enum": ["waiting", "offered", "moved_in", "closed"] }
+      },
+      "required": ["id", "name", "status"]
+    },
+    "ScholarshipSource": {
+      "title": "ScholarshipSource",
+      "description": "Approved housing scholarship organization directory record.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "number" },
+        "name": { "type": "string", "maxLength": 140 },
+        "retired": { "type": "boolean" }
+      },
+      "required": ["id", "name", "retired"]
+    },
+    "ScholarshipApplication": {
+      "title": "ScholarshipApplication",
+      "description": "Scholarship funding request tied to a resident and house.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "number" },
+        "residentId": { "type": "number" },
+        "houseNumber": { "type": "number" },
+        "sourceId": { "type": "number" },
+        "status": { "type": "string", "enum": ["planning", "applied", "approved", "denied", "paid"] }
+      },
+      "required": ["id", "residentId", "houseNumber", "sourceId", "status"]
+    },
+    "Notice": {
+      "title": "Notice",
+      "description": "Coordinator or house manager operational alert.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "number" },
+        "title": { "type": "string", "maxLength": 200 },
+        "dismissed": { "type": "boolean" }
+      },
+      "required": ["id", "title", "dismissed"]
+    },
+    "AuditEntry": {
+      "title": "AuditEntry",
+      "description": "Append-only staff audit log entry.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "number" },
+        "action": { "type": "string", "maxLength": 120 },
+        "subject": { "type": "string", "maxLength": 240 },
+        "actorName": { "type": "string", "maxLength": 140 },
+        "createdAt": { "type": "string", "maxLength": 64 }
+      },
+      "required": ["id", "action", "subject", "actorName", "createdAt"]
+    }
+  },
+  "firestore": {
+    "/workspace_secrets/{secretId}": {
+      "schema": { "$ref": "#/entities/WorkspaceSecret" },
+      "description": "Coordinator-only house key secret."
+    },
+    "/workspace_meta/{docId}": {
+      "schema": { "$ref": "#/entities/WorkspaceConfig" },
+      "description": "Portal policy, bed counts, and Google Sheets sync configuration."
+    },
+    "/uid_roles/{uid}": {
+      "schema": { "$ref": "#/entities/UidRole" },
+      "description": "Verified Firebase Auth UID role assignment."
+    },
+    "/account_invites/{emailKey}": {
+      "schema": { "$ref": "#/entities/AccountInvite" },
+      "description": "Pre-authorized account invites indexed by lowercased email."
+    },
+    "/resident_codes/{code}": {
+      "schema": { "$ref": "#/entities/ResidentCode" },
+      "description": "Claim codes linking personal emails to resident client portals."
+    },
+    "/accounts/{accountId}": {
+      "schema": { "$ref": "#/entities/Account" },
+      "description": "Staff and resident portal accounts."
+    },
+    "/residents/{residentId}": {
+      "schema": { "$ref": "#/entities/Resident" },
+      "description": "Active and moved-out residents."
+    },
+    "/former_residents/{entryId}": {
+      "schema": { "$ref": "#/entities/FormerResident" },
+      "description": "Former resident discharge records."
+    },
+    "/invoices/{invoiceId}": {
+      "schema": { "$ref": "#/entities/Invoice" },
+      "description": "Rent invoices and payments."
+    },
+    "/back_rent_invoices/{backRentId}": {
+      "schema": { "$ref": "#/entities/BackRentInvoice" },
+      "description": "Back-rent balance invoices."
+    },
+    "/ledger_months/{monthId}": {
+      "schema": { "$ref": "#/entities/LedgerMonth" },
+      "description": "Monthly rent ledger rows and Friday dates."
+    },
+    "/waitlist/{personId}": {
+      "schema": { "$ref": "#/entities/WaitlistPerson" },
+      "description": "Bed waitlist entries."
+    },
+    "/meeting_lists/{listId}": {
+      "schema": { "$ref": "#/entities/MeetingList" },
+      "description": "Weekly resident 12-step meeting lists."
+    },
+    "/contracts/{contractId}": {
+      "schema": { "$ref": "#/entities/BehavioralContract" },
+      "description": "Resident behavioral contracts."
+    },
+    "/house_minutes/{meetingId}": {
+      "schema": { "$ref": "#/entities/HouseMinutes" },
+      "description": "Weekly house meeting minutes and check-ins."
+    },
+    "/welcome_letters/{letterId}": {
+      "schema": { "$ref": "#/entities/WelcomeLetter" },
+      "description": "Welcome letters and emergency contacts."
+    },
+    "/saved_guests/{guestId}": {
+      "schema": { "$ref": "#/entities/SavedGuest" },
+      "description": "Resident saved guest profiles."
+    },
+    "/visitors/{visitId}": {
+      "schema": { "$ref": "#/entities/VisitorRequest" },
+      "description": "Resident visitor requests and staff decisions."
+    },
+    "/scholarship_sources/{sourceId}": {
+      "schema": { "$ref": "#/entities/ScholarshipSource" },
+      "description": "Housing scholarship organizations."
+    },
+    "/scholarship_applications/{appId}": {
+      "schema": { "$ref": "#/entities/ScholarshipApplication" },
+      "description": "Resident scholarship applications."
+    },
+    "/notices/{noticeId}": {
+      "schema": { "$ref": "#/entities/Notice" },
+      "description": "Staff notices and alerts."
+    },
+    "/audit_log/{auditId}": {
+      "schema": { "$ref": "#/entities/AuditEntry" },
+      "description": "Immutable operational audit log."
+    }
+  }
+}

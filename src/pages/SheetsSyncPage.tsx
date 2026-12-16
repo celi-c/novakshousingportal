@@ -1096,11 +1096,19 @@ export function SheetsSyncPage() {
               <ul className="max-h-72 divide-y divide-line overflow-y-auto rounded-md border border-line text-sm">
                 {inspected.entries.slice(0, 50).map((e, i) => (
                   <li key={i} className="flex items-center justify-between gap-2 px-3 py-2">
-                    <span>
+                    <span className="min-w-0 truncate">
+                      {e.clientNumber ? (
+                        <span className="mr-2 font-mono text-xs font-semibold text-muted tabular-nums">
+                          #{e.clientNumber}
+                        </span>
+                      ) : null}
                       <span className="font-semibold">{e.name}</span> · House {e.houseNumber}
+                      {e.ban === 'yes' ? <span className="ml-2 text-xs font-semibold text-danger-ink">Ban</span> : null}
                     </span>
-                    <span className="text-xs text-muted">
-                      {e.status === 'active' ? `${formatMoney(e.weeklyRentCents)}/wk` : 'Moved out'}
+                    <span className="shrink-0 text-xs text-muted tabular-nums">
+                      {e.status === 'active'
+                        ? `${formatMoney(e.weeklyRentCents)}/wk`
+                        : `Moved out${e.stillOwesCents ? ` · owes ${formatMoney(e.stillOwesCents)}` : ''}`}
                     </span>
                   </li>
                 ))}

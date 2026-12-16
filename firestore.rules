@@ -1,0 +1,499 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Global Safety Net (Default Deny)
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // --- Helper Primitives ---
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-@.]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null
+        && request.auth.uid != null
+        && request.auth.token.email_verified == true
+        && request.auth.token.email is string;
+    }
+
+    function callerEmail() {
+      return request.auth.token.email.lower();
+    }
+
+    function isBootstrapCoordinator() {
+      return isSignedIn() && (
+        callerEmail() == 'celi@novaksrecoveryhousing.com' ||
+        callerEmail() == 'ccabazza@novaksrecoveryhousing.com'
+      );
+    }
+
+    function roleDocExists() {
+      return exists(/databases/$(database)/documents/uid_roles/$(request.auth.uid));
+    }
+
+    function roleDoc() {
+      return get(/databases/$(database)/documents/uid_roles/$(request.auth.uid)).data;
+    }
+
+    function isActiveUser() {
+      return isSignedIn() && (
+        isBootstrapCoordinator() ||
+        (roleDocExists() && roleDoc().status == 'active')
+      );
+    }
+
+    function isCoordinator() {
+      return isSignedIn() && (
+        isBootstrapCoordinator() ||
+        (roleDocExists() && roleDoc().status == 'active' && roleDoc().role == 'Housing coordinator')
+      );
+    }
+
+    function isHouseManager() {
+      return isActiveUser() && roleDocExists() && roleDoc().role == 'House manager';
+    }
+
+    function myManagerHouse() {
+      return roleDocExists() && roleDoc().houseNumber is int ? roleDoc().houseNumber : -1;
+    }
+
+    function myCoordinatorOwnHouse() {
+      return roleDocExists() && roleDoc().ownHouse is int ? roleDoc().ownHouse : -1;
+    }
+
+    function isStaff() {
+      return isCoordinator() || isHouseManager();
+    }
+
+    function isResident() {
+      return isActiveUser() && roleDocExists() && roleDoc().role == 'Resident' && roleDoc().residentId is int;
+    }
+
+    function myResidentId() {
+      return roleDocExists() && roleDoc().residentId is int ? roleDoc().residentId : -1;
+    }
+
+    function canManageHouse(house) {
+      return isCoordinator() || (isHouseManager() && house is int && myManagerHouse() == house);
+    }
+
+    function matchesHouseKey(candidate) {
+      return candidate is string
+        && candidate.size() >= 4
+        && candidate.size() <= 64
+        && exists(/databases/$(database)/documents/workspace_secrets/house_key)
+        && candidate == get(/databases/$(database)/documents/workspace_secrets/house_key).data.key;
+    }
+
+    function isValidRoleName(role) {
+      return role in ['Housing coordinator', 'House manager', 'Resident'];
+    }
+
+    function isValidUidRolePayload(data, uid) {
+      return data.keys().hasAll(['uid', 'email', 'role', 'status'])
+        && data.keys().hasOnly([
+          'uid', 'accountId', 'email', 'role', 'houseNumber', 'ownHouse',
+          'residentId', 'status', 'houseKeyInput', 'claimCodeInput',
+          'createdAt', 'lastSignInAt'
+        ])
+        && data.uid is string && data.uid == uid && data.uid.size() <= 128
+        && data.email is string && data.email.size() >= 3 && data.email.size() <= 200
+        && isValidRoleName(data.role)
+        && data.status in ['active', 'disabled']
+        && (!('accountId' in data) || data.accountId is int)
+        && (!('houseNumber' in data) || data.houseNumber == null || data.houseNumber is int)
+        && (!('ownHouse' in data) || data.ownHouse == null || data.ownHouse is int)
+        && (!('residentId' in data) || data.residentId == null || data.residentId is int)
+        && (!('houseKeyInput' in data) || (data.houseKeyInput is string && data.houseKeyInput.size() <= 64))
+        && (!('claimCodeInput' in data) || (data.claimCodeInput is string && data.claimCodeInput.size() <= 32))
+        && (!('createdAt' in data) || (data.createdAt is string && data.createdAt.size() <= 64))
+        && (!('lastSignInAt' in data) || (data.lastSignInAt is string && data.lastSignInAt.size() <= 64));
+    }
+
+    function isValidInviteMatch(data) {
+      return exists(/databases/$(database)/documents/account_invites/$(callerEmail()))
+        && get(/databases/$(database)/documents/account_invites/$(callerEmail())).data.status == 'active'
+        && get(/databases/$(database)/documents/account_invites/$(callerEmail())).data.role == data.role;
+    }
+
+    function isValidResidentClaim(data) {
+      return data.role == 'Resident'
+        && ('claimCodeInput' in data)
+        && data.claimCodeInput is string
+        && data.claimCodeInput.size() >= 4
+        && data.claimCodeInput.size() <= 32
+        && exists(/databases/$(database)/documents/resident_codes/$(data.claimCodeInput))
+        && get(/databases/$(database)/documents/resident_codes/$(data.claimCodeInput)).data.active == true
+        && data.residentId is int
+        && get(/databases/$(database)/documents/resident_codes/$(data.claimCodeInput)).data.residentId == data.residentId;
+    }
+
+    function isValidSecretPayload(data) {
+      return data.keys().hasAll(['key', 'updatedAt', 'updatedBy'])
+        && data.keys().hasOnly(['key', 'updatedAt', 'updatedBy'])
+        && data.key is string && data.key.size() >= 4 && data.key.size() <= 64
+        && data.updatedAt is string && data.updatedAt.size() <= 64
+        && data.updatedBy is string && data.updatedBy.size() >= 1 && data.updatedBy.size() <= 120;
+    }
+
+    function isValidAccountPayload(data) {
+      return data.keys().hasAll(['id', 'name', 'email', 'role', 'status', 'createdAt'])
+        && data.keys().hasOnly([
+          'id', 'uid', 'name', 'email', 'password', 'role', 'staffTitle',
+          'houseNumber', 'ownHouse', 'residentId', 'status',
+          'createdAt', 'lastSignInAt', 'resetRequestedAt', 'resetToken'
+        ])
+        && data.id is int
+        && data.name is string && data.name.size() >= 1 && data.name.size() <= 140
+        && data.email is string && data.email.size() >= 3 && data.email.size() <= 200
+        && isValidRoleName(data.role)
+        && data.status in ['active', 'disabled']
+        && data.createdAt is string && data.createdAt.size() <= 64
+        && (!('uid' in data) || data.uid == null || (data.uid is string && data.uid.size() <= 128))
+        && (!('password' in data) || (data.password is string && data.password.size() <= 200))
+        && (!('houseNumber' in data) || data.houseNumber == null || data.houseNumber is int)
+        && (!('ownHouse' in data) || data.ownHouse == null || data.ownHouse is int)
+        && (!('residentId' in data) || data.residentId == null || data.residentId is int)
+        && (!('lastSignInAt' in data) || data.lastSignInAt == null || (data.lastSignInAt is string && data.lastSignInAt.size() <= 64));
+    }
+
+    // --- Collection Rules ---
+
+    match /test/{docId} {
+      allow get: if docId == 'connection';
+      allow list, write: if false;
+    }
+
+    // Coordinator-only House Key secret
+    match /workspace_secrets/{secretId} {
+      allow get: if isValidId(secretId) && isCoordinator();
+      allow list, delete: if false;
+      allow create, update: if isValidId(secretId) && isCoordinator() && isValidSecretPayload(incoming());
+    }
+
+    // Workspace config (bedCounts, maxAccounts, sheetSync, nextId)
+    match /workspace_meta/{docId} {
+      allow get: if isValidId(docId) && isActiveUser();
+      allow list: if isCoordinator();
+      allow create, update: if isValidId(docId) && isStaff();
+      allow delete: if false;
+    }
+
+    // Verified Firebase UID -> Role binding
+    match /uid_roles/{uid} {
+      allow get: if isValidId(uid) && isSignedIn() && (request.auth.uid == uid || isCoordinator());
+      allow list: if isCoordinator();
+      allow create: if isValidId(uid)
+        && isSignedIn()
+        && isValidUidRolePayload(incoming(), uid)
+        && (
+          isCoordinator() ||
+          (
+            request.auth.uid == uid
+            && incoming().email == callerEmail()
+            && incoming().status == 'active'
+            && (
+              (isBootstrapCoordinator() && incoming().role == 'Housing coordinator') ||
+              isValidInviteMatch(incoming()) ||
+              (incoming().role in ['House manager', 'Housing coordinator'] && ('houseKeyInput' in incoming()) && matchesHouseKey(incoming().houseKeyInput)) ||
+              isValidResidentClaim(incoming())
+            )
+          )
+        );
+      allow update: if isValidId(uid)
+        && isSignedIn()
+        && isValidUidRolePayload(incoming(), uid)
+        && (
+          isCoordinator() ||
+          (
+            request.auth.uid == uid
+            && incoming().diff(existing()).affectedKeys().hasOnly(['lastSignInAt', 'accountId'])
+            && incoming().role == existing().role
+            && incoming().email == existing().email
+            && incoming().status == existing().status
+          )
+        );
+      allow delete: if isValidId(uid) && isCoordinator();
+    }
+
+    // Pre-authorized invites indexed by email
+    match /account_invites/{emailKey} {
+      allow get: if isValidId(emailKey) && isSignedIn() && (emailKey == callerEmail() || isCoordinator());
+      allow list: if isCoordinator();
+      allow create, update, delete: if isValidId(emailKey) && isCoordinator();
+    }
+
+    // Active resident claim code index
+    match /resident_codes/{code} {
+      allow get: if isValidId(code) && isSignedIn();
+      allow list: if isStaff();
+      allow create, update, delete: if isValidId(code) && isStaff();
+    }
+
+    // Accounts (PII restricted to Coordinator or owning signed-in user)
+    match /accounts/{accountId} {
+      allow get: if isValidId(accountId) && isSignedIn() && (isCoordinator() || existing().email == callerEmail());
+      allow list: if isCoordinator() || (isSignedIn() && resource.data.email == callerEmail());
+      allow create: if isValidId(accountId)
+        && isSignedIn()
+        && isValidAccountPayload(incoming())
+        && (
+          isCoordinator() ||
+          (
+            incoming().email == callerEmail()
+            && incoming().status == 'active'
+            && (
+              (isBootstrapCoordinator() && incoming().role == 'Housing coordinator') ||
+              isValidInviteMatch(incoming()) ||
+              (
+                existsAfter(/databases/$(database)/documents/uid_roles/$(request.auth.uid))
+                && getAfter(/databases/$(database)/documents/uid_roles/$(request.auth.uid)).data.role == incoming().role
+                && getAfter(/databases/$(database)/documents/uid_roles/$(request.auth.uid)).data.email == callerEmail()
+              )
+            )
+          )
+        );
+      allow update: if isValidId(accountId)
+        && isSignedIn()
+        && isValidAccountPayload(incoming())
+        && (
+          isCoordinator() ||
+          (
+            existing().email == callerEmail()
+            && incoming().diff(existing()).affectedKeys().hasOnly(['lastSignInAt', 'uid', 'name'])
+            && incoming().role == existing().role
+            && incoming().email == existing().email
+            && incoming().status == existing().status
+          )
+        );
+      allow delete: if isValidId(accountId) && isCoordinator();
+    }
+
+    // Residents
+    match /residents/{residentId} {
+      allow get: if isValidId(residentId) && (
+        isCoordinator() ||
+        canManageHouse(existing().houseNumber) ||
+        (isResident() && existing().id == myResidentId())
+      );
+      allow list: if isCoordinator()
+        || (isHouseManager() && resource.data.houseNumber == myManagerHouse())
+        || (isResident() && resource.data.id == myResidentId());
+      allow create, update: if isValidId(residentId) && isStaff() && canManageHouse(incoming().houseNumber);
+      allow delete: if isValidId(residentId) && isCoordinator();
+    }
+
+    // Former residents & back-rent invoices (staff only)
+    match /former_residents/{entryId} {
+      allow get: if isValidId(entryId) && canManageHouse(existing().houseNumber);
+      allow list: if isCoordinator() || (isHouseManager() && resource.data.houseNumber == myManagerHouse());
+      allow create, update: if isValidId(entryId) && canManageHouse(incoming().houseNumber);
+      allow delete: if isValidId(entryId) && isCoordinator();
+    }
+
+    match /back_rent_invoices/{backRentId} {
+      allow get: if isValidId(backRentId) && canManageHouse(existing().houseNumber);
+      allow list: if isCoordinator() || (isHouseManager() && resource.data.houseNumber == myManagerHouse());
+      allow create, update: if isValidId(backRentId) && canManageHouse(incoming().houseNumber);
+      allow delete: if isValidId(backRentId) && isCoordinator();
+    }
+
+    // Rent Invoices (resident can read/sign/unable own invoices; staff manages house)
+    match /invoices/{invoiceId} {
+      allow get: if isValidId(invoiceId) && (
+        canManageHouse(existing().houseNumber) ||
+        (isResident() && existing().residentId == myResidentId())
+      );
+      allow list: if isCoordinator()
+        || (isHouseManager() && resource.data.houseNumber == myManagerHouse())
+        || (isResident() && resource.data.residentId == myResidentId());
+      allow create: if isValidId(invoiceId) && canManageHouse(incoming().houseNumber);
+      allow update: if isValidId(invoiceId) && (
+        canManageHouse(incoming().houseNumber) ||
+        (
+          isResident()
+          && existing().residentId == myResidentId()
+          && incoming().residentId == existing().residentId
+          && incoming().diff(existing()).affectedKeys().hasOnly(['signedName', 'signedAt', 'signatureData', 'status', 'unableNote'])
+        )
+      );
+      allow delete: if isValidId(invoiceId) && isCoordinator();
+    }
+
+    // Monthly Ledger Grids (staff only)
+    match /ledger_months/{monthId} {
+      allow get: if isValidId(monthId) && isStaff();
+      allow list: if isCoordinator() || isHouseManager();
+      allow create, update: if isValidId(monthId) && isStaff();
+      allow delete: if isValidId(monthId) && isCoordinator();
+    }
+
+    // Waitlist (staff only)
+    match /waitlist/{personId} {
+      allow get: if isValidId(personId) && isStaff();
+      allow list: if isCoordinator() || isHouseManager();
+      allow create, update: if isValidId(personId) && isStaff();
+      allow delete: if isValidId(personId) && isCoordinator();
+    }
+
+    // Meeting attendance lists
+    match /meeting_lists/{listId} {
+      allow get: if isValidId(listId) && (
+        canManageHouse(existing().houseNumber) ||
+        (isResident() && existing().residentId == myResidentId())
+      );
+      allow list: if isCoordinator()
+        || (isHouseManager() && resource.data.houseNumber == myManagerHouse())
+        || (isResident() && resource.data.residentId == myResidentId());
+      allow create: if isValidId(listId) && (
+        canManageHouse(incoming().houseNumber) ||
+        (isResident() && incoming().residentId == myResidentId())
+      );
+      allow update: if isValidId(listId) && (
+        canManageHouse(incoming().houseNumber) ||
+        (isResident() && existing().residentId == myResidentId() && incoming().residentId == existing().residentId)
+      );
+      allow delete: if isValidId(listId) && isCoordinator();
+    }
+
+    // Behavioral contracts
+    match /contracts/{contractId} {
+      allow get: if isValidId(contractId) && (
+        canManageHouse(existing().houseNumber) ||
+        (isResident() && existing().residentId == myResidentId())
+      );
+      allow list: if isCoordinator()
+        || (isHouseManager() && resource.data.houseNumber == myManagerHouse())
+        || (isResident() && resource.data.residentId == myResidentId());
+      allow create: if isValidId(contractId) && canManageHouse(incoming().houseNumber);
+      allow update: if isValidId(contractId) && (
+        canManageHouse(incoming().houseNumber) ||
+        (
+          isResident()
+          && existing().residentId == myResidentId()
+          && incoming().residentId == existing().residentId
+          && incoming().diff(existing()).affectedKeys().hasOnly(['signedName', 'signedAt', 'signatureData', 'status'])
+        )
+      );
+      allow delete: if isValidId(contractId) && isCoordinator();
+    }
+
+    // House meeting minutes
+    match /house_minutes/{meetingId} {
+      allow get: if isValidId(meetingId) && (
+        canManageHouse(existing().houseNumber) ||
+        (isResident() && existing().houseNumber == roleDoc().houseNumber)
+      );
+      allow list: if isCoordinator()
+        || (isHouseManager() && resource.data.houseNumber == myManagerHouse())
+        || (isResident() && resource.data.houseNumber == roleDoc().houseNumber);
+      allow create: if isValidId(meetingId) && canManageHouse(incoming().houseNumber);
+      allow update: if isValidId(meetingId) && (
+        canManageHouse(incoming().houseNumber) ||
+        (isResident() && existing().houseNumber == roleDoc().houseNumber && incoming().diff(existing()).affectedKeys().hasOnly(['lines', 'updatedAt']))
+      );
+      allow delete: if isValidId(meetingId) && isCoordinator();
+    }
+
+    // Welcome letters
+    match /welcome_letters/{letterId} {
+      allow get: if isValidId(letterId) && (
+        canManageHouse(existing().houseNumber) ||
+        (isResident() && existing().residentId == myResidentId())
+      );
+      allow list: if isCoordinator()
+        || (isHouseManager() && resource.data.houseNumber == myManagerHouse())
+        || (isResident() && resource.data.residentId == myResidentId());
+      allow create: if isValidId(letterId) && canManageHouse(incoming().houseNumber);
+      allow update: if isValidId(letterId) && (
+        canManageHouse(incoming().houseNumber) ||
+        (
+          isResident()
+          && existing().residentId == myResidentId()
+          && incoming().residentId == existing().residentId
+          && incoming().diff(existing()).affectedKeys().hasOnly(['signedName', 'signedAt', 'signatureData', 'status'])
+        )
+      );
+      allow delete: if isValidId(letterId) && isCoordinator();
+    }
+
+    // Saved guests & Visitor requests
+    match /saved_guests/{guestId} {
+      allow get: if isValidId(guestId) && (isStaff() || (isResident() && existing().residentId == myResidentId()));
+      allow list: if isCoordinator() || isHouseManager() || (isResident() && resource.data.residentId == myResidentId());
+      allow create: if isValidId(guestId) && (isStaff() || (isResident() && incoming().residentId == myResidentId()));
+      allow update: if isValidId(guestId) && (isStaff() || (isResident() && existing().residentId == myResidentId() && incoming().residentId == existing().residentId));
+      allow delete: if isValidId(guestId) && (isCoordinator() || (isResident() && existing().residentId == myResidentId()));
+    }
+
+    match /visitors/{visitId} {
+      allow get: if isValidId(visitId) && (
+        canManageHouse(existing().houseNumber) ||
+        (isResident() && existing().residentId == myResidentId())
+      );
+      allow list: if isCoordinator()
+        || (isHouseManager() && resource.data.houseNumber == myManagerHouse())
+        || (isResident() && resource.data.residentId == myResidentId());
+      allow create: if isValidId(visitId) && (
+        canManageHouse(incoming().houseNumber) ||
+        (isResident() && incoming().residentId == myResidentId() && incoming().status == 'pending')
+      );
+      allow update: if isValidId(visitId) && (
+        canManageHouse(incoming().houseNumber) ||
+        (isCoordinator() && myCoordinatorOwnHouse() == existing().houseNumber)
+      );
+      allow delete: if isValidId(visitId) && isCoordinator();
+    }
+
+    // Scholarships
+    match /scholarship_sources/{sourceId} {
+      allow get: if isValidId(sourceId) && isActiveUser();
+      allow list: if isActiveUser();
+      allow create, update: if isValidId(sourceId) && isStaff();
+      allow delete: if isValidId(sourceId) && isCoordinator();
+    }
+
+    match /scholarship_applications/{appId} {
+      allow get: if isValidId(appId) && (
+        canManageHouse(existing().houseNumber) ||
+        (isResident() && existing().residentId == myResidentId())
+      );
+      allow list: if isCoordinator()
+        || (isHouseManager() && resource.data.houseNumber == myManagerHouse())
+        || (isResident() && resource.data.residentId == myResidentId());
+      allow create, update: if isValidId(appId) && canManageHouse(incoming().houseNumber);
+      allow delete: if isValidId(appId) && isCoordinator();
+    }
+
+    // Notices
+    match /notices/{noticeId} {
+      allow get: if isValidId(noticeId) && (
+        isCoordinator() ||
+        (isHouseManager() && existing().houseNumber == myManagerHouse())
+      );
+      allow list: if isCoordinator() || (isHouseManager() && resource.data.houseNumber == myManagerHouse());
+      allow create, update: if isValidId(noticeId) && isStaff();
+      allow delete: if isValidId(noticeId) && isCoordinator();
+    }
+
+    // Append-only Audit Log
+    match /audit_log/{auditId} {
+      allow get, list: if isStaff();
+      allow create: if isValidId(auditId) && isStaff();
+      allow update, delete: if false;
+    }
+  }
+}

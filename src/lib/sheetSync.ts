@@ -313,12 +313,17 @@ export interface ParsedLedgerSheet {
 export interface ParsedResidentsSheet {
   kind: 'residents';
   entries: {
+    clientNumber?: number | null;
     name: string;
     houseNumber: number;
     status: 'active' | 'moved_out';
     weeklyRentCents: number;
     moveInDate: string;
     moveOutDate: string;
+    owedCents?: number | null;
+    stillOwesCents?: number | null;
+    ban?: 'no' | 'yes';
+    banReason?: string;
     notes: string;
   }[];
 }
@@ -397,12 +402,19 @@ export function inspectSheetGrid(
     opts?.tabName?.toLowerCase() === 'residents' ||
     (headerRow0.includes('name') && headerRow0.includes('house') && headerRow0.includes('status'))
   ) {
+    const numIdx = headerRow0.findIndex(
+      (h) => h === 'no' || h === 'no.' || h === '#' || h === 'number' || h === 'client #' || h === 'client no' || h === 'id'
+    );
     const nameIdx = headerRow0.findIndex((h) => h === 'name' || h === 'resident');
     const houseIdx = headerRow0.findIndex((h) => h.includes('house'));
     const statusIdx = headerRow0.findIndex((h) => h.includes('status'));
     const rateIdx = headerRow0.findIndex((h) => h.includes('rate') || h.includes('rent'));
     const moveInIdx = headerRow0.findIndex((h) => h.includes('move in') || h.includes('moved in'));
-    const moveOutIdx = headerRow0.findIndex((h) => h.includes('move out') || h.includes('moved out'));
+    const moveOutIdx = headerRow0.findIndex((h) => h.includes('move out') || h.includes('moved out') || h.includes('when they left'));
+    const owedIdx = headerRow0.findIndex((h) => h.includes('what they owed') || h === 'owed' || h.includes('owed at'));
+    const stillOwesIdx = headerRow0.findIndex((h) => h.includes('still owes') || h.includes('still owe'));
+    const banIdx = headerRow0.findIndex((h) => h === 'ban' || h === 'ban?' || h.includes('do not re-admit'));
+    const whyIdx = headerRow0.findIndex((h) => h === 'why' || h.includes('ban reason') || h === 'reason');
     const notesIdx = headerRow0.findIndex((h) => h.includes('note'));
 
     const entries: ParsedResidentsSheet['entries'] = [];
@@ -410,6 +422,8 @@ export function inspectSheetGrid(
       const r = grid[i] ?? [];
       const name = (r[nameIdx] || '').trim();
       if (!name) continue;
+      const rawNum = numIdx >= 0 ? Number(String(r[numIdx] || '').replace(/[^0-9]/g, '')) : NaN;
+      const clientNumber = Number.isFinite(rawNum) && rawNum > 0 ? rawNum : null;
       const houseRaw = r[houseIdx] || '';
       const houseNum =
         matchHouseFromLabel(houseRaw) ||
@@ -420,13 +434,25 @@ export function inspectSheetGrid(
           ? 'moved_out'
           : 'active';
       const rateNum = Number((r[rateIdx] || '190').replace(/[^0-9.]/g, '')) || 190;
+      const owedCents = owedIdx >= 0 ? parseSheetBalanceCents(r[owedIdx] || '') : null;
+      const stillOwesCents = stillOwesIdx >= 0 ? parseSheetBalanceCents(r[stillOwesIdx] || '') : owedCents;
+      const banRaw = (banIdx >= 0 ? r[banIdx] : '')?.trim().toLowerCase() || '';
+      const ban: 'no' | 'yes' =
+        banRaw === 'yes' || banRaw === 'y' || banRaw === 'true' || banRaw.includes('ban') ? 'yes' : 'no';
+      const banReason = (whyIdx >= 0 ? r[whyIdx] : '')?.trim() || '';
+
       entries.push({
+        clientNumber,
         name,
         houseNumber: houseNum,
         status,
         weeklyRentCents: Math.round(rateNum * 100),
         moveInDate: (moveInIdx >= 0 ? r[moveInIdx] : '')?.trim() || todayIso(),
         moveOutDate: (moveOutIdx >= 0 ? r[moveOutIdx] : '')?.trim() || '',
+        owedCents,
+        stillOwesCents,
+        ban,
+        banReason,
         notes: (notesIdx >= 0 ? r[notesIdx] : '')?.trim() || '',
       });
     }

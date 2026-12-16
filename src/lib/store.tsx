@@ -1,4 +1,29 @@
-import React, { createContext, useCallback, useContext, useEffect, useMemo, useState } from 'react';
+import React, { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
+import { onAuthStateChanged, type User } from 'firebase/auth';
+import { doc, onSnapshot } from 'firebase/firestore';
+import {
+  DEFAULT_HOUSE_KEY,
+  exportAppStateBackup,
+  fetchBundledBackupState,
+  generateHouseKey,
+} from './backup';
+import {
+  BOOTSTRAP_COORDINATOR_EMAILS,
+  OperationType,
+  auth,
+  claimInviteInFirestore,
+  claimResidentWithCodeInFirestore,
+  db,
+  diffAndSyncStateToFirestore,
+  fetchUidRole,
+  fetchWorkspaceMeta,
+  handleFirestoreError,
+  joinStaffWithHouseKeyInFirestore,
+  loadWorkspaceFromFirestore,
+  pushFullStateToFirestore,
+  registerBootstrapCoordinatorRole,
+  type UidRoleDoc,
+} from './firebase';
 import {
   formatWeekRange,
   getFridaysInMonth,
@@ -13,6 +38,7 @@ import { createSeedState } from './seed';
 import type {
   Access,
   Account,
+  AccountPolicy,
   AccountRole,
   AppState,
   BackRentInvoice,
@@ -43,17 +69,110 @@ import type { ParsedLedgerSheet, ParsedResidentsSheet } from './sheetSync';
 
 const STORAGE_KEY = 'novaks_house_state_v1';
 
+export const DEFAULT_ACCOUNT_POLICY: AccountPolicy = {
+  houseKey: DEFAULT_HOUSE_KEY,
+  staffSignupMode: 'house_key',
+  maxAccounts: 100,
+};
+
+export interface CloudSyncStatus {
+  active: boolean;
+  syncing: boolean;
+  lastSyncedAt: string | null;
+  error: string | null;
+}
+
+export type GoogleSignInResult =
+  | { ok: true }
+  | {
+      ok: false;
+      reason: 'disabled' | 'needs_key_or_code' | 'limit_reached' | 'missing_email';
+      email: string;
+      displayName: string;
+      error: string;
+    };
+
+function getNextClientNumber(
+  residents: Pick<Resident, 'clientNumber'>[],
+  formerResidents: Pick<FormerResident, 'clientNumber'>[] = []
+): number {
+  let max = 0;
+  for (const r of residents) {
+    if (typeof r.clientNumber === 'number' && Number.isFinite(r.clientNumber) && r.clientNumber > max) {
+      max = r.clientNumber;
+    }
+  }
+  for (const f of formerResidents) {
+    if (typeof f.clientNumber === 'number' && Number.isFinite(f.clientNumber) && f.clientNumber > max) {
+      max = f.clientNumber;
+    }
+  }
+  return max + 1;
+}
+
+function normalizeLoadedState(raw: AppState): AppState {
+  const mode = raw.accountPolicy?.staffSignupMode;
+  const normalizedMode: AccountPolicy['staffSignupMode'] =
+    mode === 'coordinator_only' || mode === 'open_up_to_limit' || mode === 'house_key'
+      ? mode
+      : 'house_key';
+
+  const usedNumbers = new Set<number>();
+  for (const r of raw.residents || []) {
+    const n = (r as Partial<Resident>).clientNumber;
+    if (typeof n === 'number' && Number.isFinite(n) && n > 0) {
+      usedNumbers.add(n);
+    }
+  }
+  let fallbackNext = 1;
+  const allocFallback = () => {
+    while (usedNumbers.has(fallbackNext)) fallbackNext++;
+    usedNumbers.add(fallbackNext);
+    return fallbackNext++;
+  };
+
+  const normalizedResidents: Resident[] = [...(raw.residents || [])]
+    .sort((a, b) => (a.clientNumber ?? a.id) - (b.clientNumber ?? b.id))
+    .map((r) => {
+      const existingNum = (r as Partial<Resident>).clientNumber;
+      const clientNumber =
+        typeof existingNum === 'number' && Number.isFinite(existingNum) && existingNum > 0
+          ? existingNum
+          : allocFallback();
+      return { ...r, clientNumber };
+    });
+
+  const resNumById = new Map(normalizedResidents.map((r) => [r.id, r.clientNumber]));
+  const normalizedFormer: FormerResident[] = (raw.formerResidents || []).map((f) => {
+    if (typeof f.clientNumber === 'number' && f.clientNumber > 0) return f;
+    const linkedNum = f.residentId !== null ? resNumById.get(f.residentId) ?? null : null;
+    return linkedNum ? { ...f, clientNumber: linkedNum } : f;
+  });
+
+  return {
+    ...raw,
+    residents: normalizedResidents,
+    formerResidents: normalizedFormer,
+    accountPolicy: {
+      houseKey: (raw.accountPolicy?.houseKey || DEFAULT_HOUSE_KEY).trim(),
+      staffSignupMode: normalizedMode,
+      maxAccounts: Number(raw.accountPolicy?.maxAccounts) || 100,
+      ...(raw.accountPolicy?.staffDomain ? { staffDomain: raw.accountPolicy.staffDomain } : {}),
+    },
+  };
+}
+
 function loadState(): AppState {
   try {
     const raw = window.localStorage.getItem(STORAGE_KEY);
-    if (!raw) return createSeedState();
+    if (!raw) return normalizeLoadedState(createSeedState());
     const parsed = JSON.parse(raw) as AppState;
     if (!parsed || parsed.version !== 1 || !Array.isArray(parsed.accounts)) {
-      return createSeedState();
+      return normalizeLoadedState(createSeedState());
     }
-    return parsed;
+    return normalizeLoadedState(parsed);
   } catch {
-    return createSeedState();
+    return normalizeLoadedState(createSeedState());
   }
 }
 
@@ -61,15 +180,33 @@ interface StoreContextValue {
   state: AppState;
   currentUser: Account | null;
   access: Access | null;
+  cloudSync: CloudSyncStatus;
   pendingInviteCode: string;
   pendingNextPath: string;
   setPendingInvite: (code: string, nextPath?: string) => void;
   clearPendingInvite: () => void;
 
   // Auth
+  accountPolicy: AccountPolicy;
   signIn: (email: string, password: string) => { ok: true } | { ok: false; error: string };
   signInDemo: (accountId: number) => void;
-  signInWithGoogleAccount: (input: { email: string | null; displayName: string | null }) => void;
+  signInWithGoogleAccount: (input: {
+    email: string | null;
+    displayName: string | null;
+    firebaseUser?: User | null;
+  }) => Promise<GoogleSignInResult>;
+  joinStaffWithHouseKey: (input: {
+    email: string;
+    name: string;
+    role: StaffTitle;
+    houseNumber?: number | null;
+    houseKey: string;
+  }) => Promise<{ ok: true } | { ok: false; error: string }>;
+  claimResidentWithGoogle: (input: {
+    email: string;
+    name: string;
+    claimCode: string;
+  }) => Promise<{ ok: true } | { ok: false; error: string }>;
   signUp: (input: {
     name: string;
     email: string;
@@ -77,12 +214,18 @@ interface StoreContextValue {
     kind: 'staff' | 'resident';
     staffTitle?: StaffTitle;
     houseNumber?: number;
+    houseKey?: string;
     claimCode?: string;
   }) => { ok: true } | { ok: false; error: string };
   requestPasswordReset: (email: string) => void;
   resetPasswordWithToken: (token: string, newPassword: string) => { ok: true } | { ok: false; error: string };
   signOut: () => void;
   resetDemoData: () => void;
+  updateHouseKey: (newKey: string) => { ok: true; key: string } | { ok: false; error: string };
+  rotateHouseKey: () => string;
+  importBackupData: (nextState: AppState, sourceLabel: string) => Promise<void>;
+  restoreBundledBackup: () => Promise<boolean>;
+  exportBackupJson: () => string;
 
   // Notices
   dismissNotice: (id: number) => void;
@@ -95,8 +238,9 @@ interface StoreContextValue {
     weeklyRentCents: number;
     moveInDate: string;
     notes?: string;
+    clientNumber?: number;
   }) => Resident;
-  updateResident: (id: number, patch: Partial<Pick<Resident, 'displayName' | 'pronoun' | 'houseNumber' | 'weeklyRentCents' | 'moveInDate' | 'notes'>>) => void;
+  updateResident: (id: number, patch: Partial<Pick<Resident, 'clientNumber' | 'displayName' | 'pronoun' | 'houseNumber' | 'weeklyRentCents' | 'moveInDate' | 'notes'>>) => void;
   regenerateClaimCode: (id: number) => string;
   moveOutResident: (id: number, input: {
     moveOutDate: string;
@@ -197,6 +341,15 @@ interface StoreContextValue {
   toggleRetireSource: (id: number) => void;
 
   // Accounts
+  createStaffAccount: (input: {
+    name: string;
+    email: string;
+    password?: string;
+    role: StaffTitle;
+    houseNumber?: number | null;
+    ownHouse?: number | null;
+  }) => { ok: true } | { ok: false; error: string };
+  updateAccountPolicy: (patch: Partial<AccountPolicy>) => void;
   updateAccount: (id: number, patch: { role?: AccountRole; houseNumber?: number | null; ownHouse?: number | null; status?: 'active' | 'disabled' }) => void;
   generateResetLink: (id: number) => string;
 }
@@ -205,16 +358,53 @@ const StoreContext = createContext<StoreContextValue | null>(null);
 
 export function StoreProvider({ children }: { children: React.ReactNode }) {
   const [state, setState] = useState<AppState>(() => loadState());
+  const stateRef = useRef<AppState>(state);
+  const [cloudSession, setCloudSession] = useState<{ uid: string; roleDoc: UidRoleDoc } | null>(null);
+  const activeRoleRef = useRef<{ uid: string; role: AccountRole; actor: string } | null>(null);
+  const manualAuthLockRef = useRef(false);
+  const lastResolvedUidRef = useRef<string | null>(null);
+  const lastLocalPushAtRef = useRef<number>(0);
+  const [cloudSync, setCloudSync] = useState<CloudSyncStatus>({
+    active: false,
+    syncing: false,
+    lastSyncedAt: null,
+    error: null,
+  });
   const [pendingInviteCode, setPendingInviteCode] = useState('');
   const [pendingNextPath, setPendingNextPath] = useState('');
 
+  const applyExternalState = useCallback((next: AppState) => {
+    const normalized = normalizeLoadedState(next);
+    stateRef.current = normalized;
+    setState(normalized);
+  }, []);
+
   useEffect(() => {
+    stateRef.current = state;
     try {
       window.localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
     } catch {
       // Ignore storage quota errors
     }
   }, [state]);
+
+  // Automatically preload the Dec 14 Novak House backup on first launch before sign-in
+  useEffect(() => {
+    let cancelled = false;
+    const cur = stateRef.current;
+    if (!cur.seededFromBackupAt && cur.currentAccountId === null) {
+      void fetchBundledBackupState().then((res) => {
+        if (!res || cancelled) return;
+        const latest = stateRef.current;
+        if (!latest.seededFromBackupAt && latest.currentAccountId === null) {
+          applyExternalState(res.state);
+        }
+      });
+    }
+    return () => {
+      cancelled = true;
+    };
+  }, [applyExternalState]);
 
   const currentUser = useMemo(
     () => state.accounts.find((a) => a.id === state.currentAccountId) ?? null,
@@ -264,7 +454,35 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
   const actorName = currentUser?.name || currentUser?.email || 'Staff';
 
   const mutate = useCallback((fn: (prev: AppState) => AppState) => {
-    setState((prev) => fn(prev));
+    const prev = stateRef.current;
+    const next = normalizeLoadedState(fn(prev));
+    stateRef.current = next;
+    setState(next);
+
+    const active = activeRoleRef.current;
+    if (active && auth.currentUser && auth.currentUser.uid === active.uid) {
+      lastLocalPushAtRef.current = Date.now();
+      const who =
+        next.accounts.find((a) => a.id === next.currentAccountId)?.name || active.actor || 'Staff';
+      setCloudSync((c) => ({ ...c, syncing: true, error: null }));
+      void diffAndSyncStateToFirestore(prev, next, active.role, who)
+        .then(() => {
+          lastLocalPushAtRef.current = Date.now();
+          setCloudSync({
+            active: true,
+            syncing: false,
+            lastSyncedAt: new Date().toISOString(),
+            error: null,
+          });
+        })
+        .catch((err) => {
+          setCloudSync((c) => ({
+            ...c,
+            syncing: false,
+            error: err instanceof Error ? err.message : String(err),
+          }));
+        });
+    }
   }, []);
 
   const withAudit = (prev: AppState, action: string, subject: string, detail: string, actor: string): AppState['auditLog'] => [
@@ -279,15 +497,246 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
     ...prev.auditLog,
   ];
 
+  const accountPolicy = useMemo<AccountPolicy>(
+    () => ({
+      houseKey: (state.accountPolicy?.houseKey || DEFAULT_ACCOUNT_POLICY.houseKey).trim(),
+      staffSignupMode: state.accountPolicy?.staffSignupMode || DEFAULT_ACCOUNT_POLICY.staffSignupMode,
+      maxAccounts: Number(state.accountPolicy?.maxAccounts) || DEFAULT_ACCOUNT_POLICY.maxAccounts,
+      ...(state.accountPolicy?.staffDomain ? { staffDomain: state.accountPolicy.staffDomain } : {}),
+    }),
+    [state.accountPolicy]
+  );
+
+  const resolveAndLoadCloudForUser = useCallback(
+    async (fbUser: User): Promise<GoogleSignInResult> => {
+      const email = (fbUser.email || '').trim().toLowerCase();
+      const displayName = (fbUser.displayName || '').trim() || email.split('@')[0] || 'Member';
+      if (!email) {
+        return {
+          ok: false,
+          reason: 'missing_email',
+          email: '',
+          displayName,
+          error: 'Google did not return an email address for this account.',
+        };
+      }
+
+      let roleDoc = await fetchUidRole(fbUser.uid);
+      if (!roleDoc) {
+        if (BOOTSTRAP_COORDINATOR_EMAILS.has(email)) {
+          const existingAcc = stateRef.current.accounts.find(
+            (a) => a.email.toLowerCase() === email
+          );
+          roleDoc = await registerBootstrapCoordinatorRole(fbUser, existingAcc);
+        } else {
+          roleDoc = await claimInviteInFirestore(fbUser);
+        }
+      }
+
+      if (!roleDoc) {
+        return {
+          ok: false,
+          reason: 'needs_key_or_code',
+          email,
+          displayName,
+          error: `${email} is not registered yet. Enter the staff House Key or your resident code below.`,
+        };
+      }
+
+      if (roleDoc.status === 'disabled') {
+        return {
+          ok: false,
+          reason: 'disabled',
+          email,
+          displayName,
+          error: 'This account is turned off. Ask the housing coordinator for help.',
+        };
+      }
+
+      const isCoord =
+        roleDoc.role === 'Housing coordinator' || BOOTSTRAP_COORDINATOR_EMAILS.has(email);
+
+      // Seed Cloud Firestore once when the coordinator connects for the first time
+      const meta = await fetchWorkspaceMeta();
+      if (!meta && isCoord) {
+        let baseState = stateRef.current;
+        if (!baseState.seededFromBackupAt) {
+          const bundled = await fetchBundledBackupState();
+          if (bundled) baseState = bundled.state;
+        }
+        const hasEmailAcc = baseState.accounts.some((a) => a.email.toLowerCase() === email);
+        let seedToPush = baseState;
+        if (!hasEmailAcc) {
+          const newId = baseState.nextId;
+          const coordAcc: Account = {
+            id: newId,
+            name: displayName,
+            email,
+            password: '',
+            role: 'Housing coordinator',
+            staffTitle: 'Housing coordinator',
+            houseNumber: null,
+            ownHouse: null,
+            residentId: null,
+            status: 'active',
+            createdAt: new Date().toISOString(),
+            lastSignInAt: new Date().toISOString(),
+          };
+          seedToPush = {
+            ...baseState,
+            nextId: newId + 1,
+            accounts: [...baseState.accounts, coordAcc],
+          };
+        }
+        await pushFullStateToFirestore(seedToPush, displayName, true);
+      }
+
+      let loaded = await loadWorkspaceFromFirestore(roleDoc, stateRef.current);
+      const existingLoadedAcc = loaded.accounts.find((a) => a.email.toLowerCase() === email);
+      if (!existingLoadedAcc && isCoord) {
+        const newId = loaded.nextId;
+        const coordAcc: Account = {
+          id: newId,
+          name: displayName,
+          email,
+          password: '',
+          role: 'Housing coordinator',
+          staffTitle: 'Housing coordinator',
+          houseNumber: null,
+          ownHouse: null,
+          residentId: null,
+          status: 'active',
+          createdAt: new Date().toISOString(),
+          lastSignInAt: new Date().toISOString(),
+        };
+        const updated: AppState = {
+          ...loaded,
+          nextId: newId + 1,
+          accounts: [...loaded.accounts, coordAcc],
+          currentAccountId: newId,
+        };
+        await diffAndSyncStateToFirestore(loaded, updated, 'Housing coordinator', displayName);
+        loaded = updated;
+      } else if (existingLoadedAcc) {
+        loaded = {
+          ...loaded,
+          currentAccountId: existingLoadedAcc.id,
+          accounts: loaded.accounts.map((a) =>
+            a.id === existingLoadedAcc.id
+              ? { ...a, lastSignInAt: new Date().toISOString() }
+              : a
+          ),
+        };
+      }
+
+      activeRoleRef.current = { uid: fbUser.uid, role: roleDoc.role, actor: displayName };
+      lastResolvedUidRef.current = fbUser.uid;
+      lastLocalPushAtRef.current = Date.now();
+      setCloudSession({ uid: fbUser.uid, roleDoc });
+      applyExternalState(loaded);
+      setCloudSync({
+        active: true,
+        syncing: false,
+        lastSyncedAt: new Date().toISOString(),
+        error: null,
+      });
+
+      return { ok: true };
+    },
+    [applyExternalState]
+  );
+
+  // Restore Firebase Auth + Cloud Firestore session on reload
+  useEffect(() => {
+    const unsub = onAuthStateChanged(auth, (fbUser) => {
+      if (!fbUser) {
+        lastResolvedUidRef.current = null;
+        activeRoleRef.current = null;
+        setCloudSession(null);
+        setCloudSync({ active: false, syncing: false, lastSyncedAt: null, error: null });
+        return;
+      }
+      if (manualAuthLockRef.current || lastResolvedUidRef.current === fbUser.uid) {
+        return;
+      }
+      setCloudSync((c) => ({ ...c, syncing: true }));
+      void resolveAndLoadCloudForUser(fbUser)
+        .then((res) => {
+          if (!res.ok) {
+            setCloudSync((c) => ({ ...c, syncing: false }));
+          }
+        })
+        .catch((err) => {
+          setCloudSync({
+            active: false,
+            syncing: false,
+            lastSyncedAt: null,
+            error: err instanceof Error ? err.message : String(err),
+          });
+        });
+    });
+    return () => unsub();
+  }, [resolveAndLoadCloudForUser]);
+
+  // Live listener on workspace_meta/config when authenticated in Cloud Firestore
+  useEffect(() => {
+    if (!cloudSession || !auth.currentUser) return;
+    let firstSnap = true;
+    const unsub = onSnapshot(
+      doc(db, 'workspace_meta', 'config'),
+      (snap) => {
+        if (firstSnap) {
+          firstSnap = false;
+          return;
+        }
+        if (!snap.exists()) return;
+        if (Date.now() - lastLocalPushAtRef.current < 2500) return;
+        void loadWorkspaceFromFirestore(cloudSession.roleDoc, stateRef.current)
+          .then((fresh) => {
+            const curEmail = auth.currentUser?.email?.toLowerCase();
+            const matched = curEmail
+              ? fresh.accounts.find((a) => a.email.toLowerCase() === curEmail)
+              : null;
+            applyExternalState({
+              ...fresh,
+              currentAccountId: matched?.id ?? stateRef.current.currentAccountId,
+            });
+            setCloudSync((c) => ({
+              ...c,
+              active: true,
+              syncing: false,
+              lastSyncedAt: new Date().toISOString(),
+            }));
+          })
+          .catch(() => {
+            // Transient snapshot refresh failures are non-fatal
+          });
+      },
+      (err) => {
+        handleFirestoreError(err, OperationType.GET, 'workspace_meta/config');
+      }
+    );
+    return () => unsub();
+  }, [cloudSession, applyExternalState]);
+
   const signIn = useCallback(
     (email: string, password: string) => {
       const norm = email.trim().toLowerCase();
       const found = state.accounts.find((a) => a.email.toLowerCase() === norm);
-      if (!found || found.password !== password) {
+      if (!found) {
         return { ok: false as const, error: 'That email and password did not match an account.' };
       }
       if (found.status === 'disabled') {
         return { ok: false as const, error: 'This account is turned off. Ask the housing coordinator for help.' };
+      }
+      if (!found.password) {
+        return {
+          ok: false as const,
+          error: 'This account uses Google Sign-In. Click "Continue with Google" below or ask for a password reset link.',
+        };
+      }
+      if (found.password !== password) {
+        return { ok: false as const, error: 'That email and password did not match an account.' };
       }
       mutate((prev) => ({
         ...prev,
@@ -318,6 +767,7 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
       kind: 'staff' | 'resident';
       staffTitle?: StaffTitle;
       houseNumber?: number;
+      houseKey?: string;
       claimCode?: string;
     }) => {
       const email = input.email.trim().toLowerCase();
@@ -327,6 +777,12 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
       if (state.accounts.some((a) => a.email.toLowerCase() === email)) {
         return { ok: false as const, error: 'An account with that email already exists. Try signing in.' };
       }
+      if (state.accounts.length >= accountPolicy.maxAccounts) {
+        return {
+          ok: false as const,
+          error: `This portal has reached the ${accountPolicy.maxAccounts}-account limit. Ask the housing coordinator to free a slot.`,
+        };
+      }
 
       if (input.kind === 'resident') {
         const code = (input.claimCode || '').trim().toUpperCase();
@@ -334,7 +790,7 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
         if (!res) {
           return {
             ok: false as const,
-            error: 'That resident code was not found. Check with your house manager (example: NH-3M7Y2K).',
+            error: 'That resident code was not found. Check with your house manager (example: 2K5NE6BV).',
           };
         }
         mutate((prev) => {
@@ -360,6 +816,27 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
           };
         });
         return { ok: true as const };
+      }
+
+      if (accountPolicy.staffSignupMode === 'coordinator_only') {
+        return {
+          ok: false as const,
+          error:
+            'Staff accounts are created by the housing coordinator right now. Ask the coordinator to add your email, or use the Resident tab with a resident code.',
+        };
+      }
+
+      if (accountPolicy.staffSignupMode === 'house_key') {
+        const entered = (input.houseKey || '').trim();
+        if (!entered) {
+          return { ok: false as const, error: 'Enter the House Key from the housing coordinator.' };
+        }
+        if (entered !== accountPolicy.houseKey.trim()) {
+          return {
+            ok: false as const,
+            error: 'That House Key did not match. Ask the housing coordinator for the current House Key.',
+          };
+        }
       }
 
       const title: StaffTitle = input.staffTitle === 'Housing coordinator' ? 'Housing coordinator' : 'House manager';
@@ -389,7 +866,7 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
       });
       return { ok: true as const };
     },
-    [state.accounts, state.residents, mutate]
+    [state.accounts, state.residents, accountPolicy, mutate]
   );
 
   const requestPasswordReset = useCallback(
@@ -425,29 +902,137 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
   );
 
   const signInWithGoogleAccount = useCallback(
-    (input: { email: string | null; displayName: string | null }) => {
-      const email = (input.email || '').trim().toLowerCase() || 'google-staff@novaks-house.org';
-      const displayName = (input.displayName || '').trim() || email.split('@')[0] || 'Coordinator';
-      mutate((prev) => {
-        const existing = prev.accounts.find((a) => a.email.toLowerCase() === email && a.status === 'active');
-        if (existing) {
+    async (input: {
+      email: string | null;
+      displayName: string | null;
+      firebaseUser?: User | null;
+    }): Promise<GoogleSignInResult> => {
+      const fbUser = input.firebaseUser ?? auth.currentUser;
+      if (fbUser) {
+        manualAuthLockRef.current = true;
+        try {
+          return await resolveAndLoadCloudForUser(fbUser);
+        } finally {
+          manualAuthLockRef.current = false;
+        }
+      }
+
+      const email = (input.email || '').trim().toLowerCase();
+      const displayName = (input.displayName || '').trim() || email.split('@')[0] || 'Member';
+      if (!email) {
+        return {
+          ok: false,
+          reason: 'missing_email',
+          email: '',
+          displayName,
+          error: 'Google did not return an email address for this account.',
+        };
+      }
+
+      const existing = stateRef.current.accounts.find((a) => a.email.toLowerCase() === email);
+      if (existing) {
+        if (existing.status === 'disabled') {
           return {
-            ...prev,
-            currentAccountId: existing.id,
-            accounts: prev.accounts.map((a) =>
-              a.id === existing.id ? { ...a, lastSignInAt: new Date().toISOString() } : a
-            ),
+            ok: false,
+            reason: 'disabled',
+            email,
+            displayName,
+            error: 'This account is turned off. Ask the housing coordinator for help.',
           };
         }
+        mutate((prev) => ({
+          ...prev,
+          currentAccountId: existing.id,
+          accounts: prev.accounts.map((a) =>
+            a.id === existing.id ? { ...a, lastSignInAt: new Date().toISOString() } : a
+          ),
+        }));
+        return { ok: true };
+      }
+
+      if (stateRef.current.accounts.length >= accountPolicy.maxAccounts) {
+        return {
+          ok: false,
+          reason: 'limit_reached',
+          email,
+          displayName,
+          error: `This portal has reached its ${accountPolicy.maxAccounts}-account limit. Ask the housing coordinator to free a slot.`,
+        };
+      }
+
+      return {
+        ok: false,
+        reason: 'needs_key_or_code',
+        email,
+        displayName,
+        error: `${email} is not registered yet. Enter the staff House Key or your resident code below.`,
+      };
+    },
+    [resolveAndLoadCloudForUser, accountPolicy.maxAccounts, mutate]
+  );
+
+  const joinStaffWithHouseKey = useCallback(
+    async (input: {
+      email: string;
+      name: string;
+      role: StaffTitle;
+      houseNumber?: number | null;
+      houseKey: string;
+    }) => {
+      const email = input.email.trim().toLowerCase();
+      const name = input.name.trim() || email.split('@')[0] || 'Staff';
+      const key = input.houseKey.trim();
+      if (!email.includes('@')) return { ok: false as const, error: 'Missing Google email address.' };
+      if (!key) return { ok: false as const, error: 'Enter the House Key from the housing coordinator.' };
+      if (accountPolicy.staffSignupMode === 'coordinator_only') {
+        return {
+          ok: false as const,
+          error: 'Staff self sign-up is turned off right now. Ask the housing coordinator to add your email.',
+        };
+      }
+      if (stateRef.current.accounts.length >= accountPolicy.maxAccounts) {
+        return {
+          ok: false as const,
+          error: `This portal has reached the ${accountPolicy.maxAccounts}-account limit.`,
+        };
+      }
+
+      if (auth.currentUser) {
+        manualAuthLockRef.current = true;
+        try {
+          const res = await joinStaffWithHouseKeyInFirestore({
+            user: auth.currentUser,
+            accountId: stateRef.current.nextId,
+            name,
+            role: input.role,
+            houseNumber: input.role === 'House manager' ? input.houseNumber ?? 4 : null,
+            houseKey: key,
+          });
+          if (!res.ok) return res;
+          await resolveAndLoadCloudForUser(auth.currentUser);
+          return { ok: true as const };
+        } finally {
+          manualAuthLockRef.current = false;
+        }
+      }
+
+      if (key !== accountPolicy.houseKey.trim()) {
+        return {
+          ok: false as const,
+          error: 'That House Key did not match. Check with the housing coordinator.',
+        };
+      }
+
+      mutate((prev) => {
         const id = prev.nextId;
         const acc: Account = {
           id,
-          name: displayName,
+          name,
           email,
           password: '',
-          role: 'Housing coordinator',
-          staffTitle: 'Housing coordinator',
-          houseNumber: null,
+          role: input.role,
+          staffTitle: input.role,
+          houseNumber: input.role === 'House manager' ? input.houseNumber ?? 4 : null,
           ownHouse: null,
           residentId: null,
           status: 'active',
@@ -461,19 +1046,94 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
           currentAccountId: id,
         };
       });
+      return { ok: true as const };
     },
-    [mutate]
+    [accountPolicy.houseKey, accountPolicy.maxAccounts, accountPolicy.staffSignupMode, mutate, resolveAndLoadCloudForUser]
+  );
+
+  const claimResidentWithGoogle = useCallback(
+    async (input: { email: string; name: string; claimCode: string }) => {
+      const email = input.email.trim().toLowerCase();
+      const name = input.name.trim() || email.split('@')[0] || 'Resident';
+      const code = input.claimCode.trim().toUpperCase();
+      if (!email.includes('@')) return { ok: false as const, error: 'Missing Google email address.' };
+      if (stateRef.current.accounts.some((a) => a.email.toLowerCase() === email)) {
+        return { ok: false as const, error: 'That email already has an account.' };
+      }
+      if (stateRef.current.accounts.length >= accountPolicy.maxAccounts) {
+        return {
+          ok: false as const,
+          error: `This portal has reached the ${accountPolicy.maxAccounts}-account limit.`,
+        };
+      }
+
+      if (auth.currentUser) {
+        manualAuthLockRef.current = true;
+        try {
+          const res = await claimResidentWithCodeInFirestore({
+            user: auth.currentUser,
+            accountId: stateRef.current.nextId,
+            name,
+            claimCode: code,
+          });
+          if (!res.ok) return res;
+          await resolveAndLoadCloudForUser(auth.currentUser);
+          return { ok: true as const };
+        } finally {
+          manualAuthLockRef.current = false;
+        }
+      }
+
+      const res = stateRef.current.residents.find((r) => r.status === 'active' && r.claimCode.toUpperCase() === code);
+      if (!res) {
+        return {
+          ok: false as const,
+          error: 'That resident code was not found. Check with your house manager (example: 2K5NE6BV).',
+        };
+      }
+      mutate((prev) => {
+        const id = prev.nextId;
+        const acc: Account = {
+          id,
+          name,
+          email,
+          password: '',
+          role: 'Resident',
+          houseNumber: res.houseNumber,
+          ownHouse: null,
+          residentId: res.id,
+          status: 'active',
+          createdAt: new Date().toISOString(),
+          lastSignInAt: new Date().toISOString(),
+        };
+        return {
+          ...prev,
+          nextId: id + 1,
+          accounts: [...prev.accounts, acc],
+          currentAccountId: id,
+        };
+      });
+      return { ok: true as const };
+    },
+    [accountPolicy.maxAccounts, mutate, resolveAndLoadCloudForUser]
   );
 
   const signOut = useCallback(() => {
+    lastResolvedUidRef.current = null;
+    activeRoleRef.current = null;
+    setCloudSession(null);
+    setCloudSync({ active: false, syncing: false, lastSyncedAt: null, error: null });
     void googleSignOut().catch(() => {});
-    mutate((prev) => ({ ...prev, currentAccountId: null }));
-  }, [mutate]);
+    const cur = stateRef.current;
+    const next = { ...cur, currentAccountId: null };
+    stateRef.current = next;
+    setState(next);
+  }, []);
 
   const resetDemoData = useCallback(() => {
-    const fresh = createSeedState();
-    setState(fresh);
-  }, []);
+    const fresh = normalizeLoadedState(createSeedState());
+    applyExternalState(fresh);
+  }, [applyExternalState]);
 
   const dismissNotice = useCallback(
     (id: number) => {
@@ -486,10 +1146,15 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
   );
 
   const createResident = useCallback(
-    (input: { displayName: string; pronoun: Pronoun; houseNumber: number; weeklyRentCents: number; moveInDate: string; notes?: string }) => {
+    (input: { displayName: string; pronoun: Pronoun; houseNumber: number; weeklyRentCents: number; moveInDate: string; notes?: string; clientNumber?: number }) => {
       const id = state.nextId;
+      const clientNumber =
+        input.clientNumber && input.clientNumber > 0
+          ? Math.round(input.clientNumber)
+          : getNextClientNumber(state.residents, state.formerResidents);
       const res: Resident = {
         id,
+        clientNumber,
         displayName: input.displayName.trim(),
         pronoun: input.pronoun,
         houseNumber: input.houseNumber,
@@ -504,18 +1169,28 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
         ...prev,
         nextId: id + 2,
         residents: [...prev.residents, res],
-        auditLog: withAudit({ ...prev, nextId: id + 1 }, 'Resident added', `${res.displayName} · House ${res.houseNumber}`, `Weekly rent $${(res.weeklyRentCents / 100).toFixed(2)}.`, actorName),
+        auditLog: withAudit(
+          { ...prev, nextId: id + 1 },
+          'Resident added',
+          `#${res.clientNumber} ${res.displayName} · House ${res.houseNumber}`,
+          `Weekly rent $${(res.weeklyRentCents / 100).toFixed(2)}.`,
+          actorName
+        ),
       }));
       return res;
     },
-    [state.nextId, mutate, actorName]
+    [state.nextId, state.residents, state.formerResidents, mutate, actorName]
   );
 
   const updateResident = useCallback(
-    (id: number, patch: Partial<Pick<Resident, 'displayName' | 'pronoun' | 'houseNumber' | 'weeklyRentCents' | 'moveInDate' | 'notes'>>) => {
+    (id: number, patch: Partial<Pick<Resident, 'clientNumber' | 'displayName' | 'pronoun' | 'houseNumber' | 'weeklyRentCents' | 'moveInDate' | 'notes'>>) => {
       mutate((prev) => ({
         ...prev,
         residents: prev.residents.map((r) => (r.id === id ? { ...r, ...patch } : r)),
+        formerResidents:
+          typeof patch.clientNumber === 'number'
+            ? prev.formerResidents.map((f) => (f.residentId === id ? { ...f, clientNumber: patch.clientNumber } : f))
+            : prev.formerResidents,
         invoices: patch.displayName
           ? prev.invoices.map((inv) => (inv.residentId === id ? { ...inv, residentName: patch.displayName! } : inv))
           : prev.invoices,
@@ -543,6 +1218,7 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
       const entry: FormerResident = {
         id: entryId,
         residentId: res.id,
+        clientNumber: res.clientNumber,
         name: res.displayName,
         houseNumber: res.houseNumber,
         moveInDate: res.moveInDate,
@@ -566,7 +1242,7 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
         auditLog: withAudit(
           { ...prev, nextId: entryId + 1 },
           'Moved out',
-          `${res.displayName} · House ${res.houseNumber}`,
+          `#${res.clientNumber} ${res.displayName} · House ${res.houseNumber}`,
           `Moved to Former residents with $${(input.owedCents / 100).toFixed(2)} owed.${input.ban === 'yes' ? ' Marked do not re-admit.' : ''}`,
           actorName
         ),
@@ -1468,6 +2144,218 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
     [mutate]
   );
 
+  const createStaffAccount = useCallback(
+    (input: {
+      name: string;
+      email: string;
+      password?: string;
+      role: StaffTitle;
+      houseNumber?: number | null;
+      ownHouse?: number | null;
+    }) => {
+      const email = input.email.trim().toLowerCase();
+      const name = input.name.trim();
+      const pw = (input.password || '').trim();
+      if (!name) return { ok: false as const, error: 'Enter the staff member name.' };
+      if (!email.includes('@')) return { ok: false as const, error: 'Enter a valid email address.' };
+      if (pw && pw.length < 8) return { ok: false as const, error: 'Password must be at least 8 characters (or leave blank for Google Sign-In).' };
+      if (state.accounts.some((a) => a.email.toLowerCase() === email)) {
+        return { ok: false as const, error: 'An account with that email already exists.' };
+      }
+      if (state.accounts.length >= accountPolicy.maxAccounts) {
+        return {
+          ok: false as const,
+          error: `Reached the ${accountPolicy.maxAccounts}-account limit. Disable or remove an old slot or raise the limit first.`,
+        };
+      }
+      mutate((prev) => {
+        const id = prev.nextId;
+        const acc: Account = {
+          id,
+          name,
+          email,
+          password: pw,
+          role: input.role,
+          staffTitle: input.role,
+          houseNumber: input.role === 'House manager' ? input.houseNumber ?? 4 : null,
+          ownHouse: input.role === 'Housing coordinator' ? input.ownHouse ?? null : null,
+          residentId: null,
+          status: 'active',
+          createdAt: new Date().toISOString(),
+          lastSignInAt: null,
+        };
+        return {
+          ...prev,
+          nextId: id + 1,
+          accounts: [...prev.accounts, acc],
+          auditLog: withAudit(
+            prev,
+            'Staff account created',
+            `${name} (${email})`,
+            `${input.role}${acc.houseNumber ? ` · House ${acc.houseNumber}` : ''}${pw ? ' · password set' : ' · Google Sign-In'}`,
+            actorName
+          ),
+        };
+      });
+      return { ok: true as const };
+    },
+    [state.accounts, accountPolicy.maxAccounts, actorName, mutate]
+  );
+
+  const updateAccountPolicy = useCallback(
+    (patch: Partial<AccountPolicy>) => {
+      mutate((prev) => {
+        const cur: AccountPolicy = {
+          houseKey: (prev.accountPolicy?.houseKey || DEFAULT_ACCOUNT_POLICY.houseKey).trim(),
+          staffSignupMode: prev.accountPolicy?.staffSignupMode || DEFAULT_ACCOUNT_POLICY.staffSignupMode,
+          maxAccounts: Number(prev.accountPolicy?.maxAccounts) || DEFAULT_ACCOUNT_POLICY.maxAccounts,
+        };
+        const nextMax =
+          patch.maxAccounts !== undefined
+            ? Math.min(1000, Math.max(1, Math.round(Number(patch.maxAccounts) || DEFAULT_ACCOUNT_POLICY.maxAccounts)))
+            : cur.maxAccounts;
+        const nextKey = patch.houseKey !== undefined ? patch.houseKey.trim() : cur.houseKey;
+        const nextMode = patch.staffSignupMode ?? cur.staffSignupMode;
+        const modeSummary =
+          nextMode === 'house_key'
+            ? 'Staff enter House Key · Residents use personal email + code'
+            : nextMode === 'coordinator_only'
+              ? 'Coordinator creates staff · Residents use personal email + code'
+              : `Anyone can sign up (up to ${nextMax})`;
+        return {
+          ...prev,
+          nextId: prev.nextId + 1,
+          accountPolicy: {
+            houseKey: nextKey,
+            staffSignupMode: nextMode,
+            maxAccounts: nextMax,
+          },
+          auditLog: withAudit(
+            prev,
+            'Account policy updated',
+            modeSummary,
+            `Account limit: ${nextMax} accounts`,
+            actorName
+          ),
+        };
+      });
+    },
+    [actorName, mutate]
+  );
+
+  const updateHouseKey = useCallback(
+    (newKey: string) => {
+      const cleaned = newKey.trim();
+      if (cleaned.length < 4 || cleaned.length > 64) {
+        return { ok: false as const, error: 'Use 4 to 64 characters for the House Key.' };
+      }
+      mutate((prev) => {
+        const cur = prev.accountPolicy ?? DEFAULT_ACCOUNT_POLICY;
+        return {
+          ...prev,
+          nextId: prev.nextId + 1,
+          accountPolicy: {
+            ...cur,
+            houseKey: cleaned,
+          },
+          auditLog: withAudit(
+            prev,
+            'House Key updated',
+            'Staff sign-up key',
+            'Updated coordinator House Key for staff sign-ups.',
+            actorName
+          ),
+        };
+      });
+      return { ok: true as const, key: cleaned };
+    },
+    [actorName, mutate]
+  );
+
+  const rotateHouseKey = useCallback(() => {
+    const nextKey = generateHouseKey();
+    updateHouseKey(nextKey);
+    return nextKey;
+  }, [updateHouseKey]);
+
+  const importBackupData = useCallback(
+    async (nextState: AppState, sourceLabel: string) => {
+      const cur = stateRef.current;
+      const activeUser = cur.accounts.find((a) => a.id === cur.currentAccountId) ?? null;
+      let accounts = [...nextState.accounts];
+      let nextId = nextState.nextId;
+      let currentAccountId: number | null = null;
+
+      if (activeUser) {
+        const match = accounts.find(
+          (a) => a.email.toLowerCase() === activeUser.email.toLowerCase()
+        );
+        if (match) {
+          currentAccountId = match.id;
+        } else {
+          const preserved: Account = { ...activeUser, id: nextId++ };
+          accounts = [...accounts, preserved];
+          currentAccountId = preserved.id;
+        }
+      }
+
+      const merged: AppState = normalizeLoadedState({
+        ...nextState,
+        nextId: nextId + 1,
+        accounts,
+        currentAccountId,
+        seededFromBackupAt: new Date().toISOString(),
+        auditLog: [
+          {
+            id: nextId,
+            action: 'Backup imported',
+            subject: sourceLabel,
+            detail: `${nextState.residents.length} residents · ${nextState.invoices.length} invoices · ${nextState.ledgerMonths.length} ledger months`,
+            actorName,
+            createdAt: new Date().toISOString(),
+          },
+          ...nextState.auditLog,
+        ],
+      });
+
+      applyExternalState(merged);
+
+      const active = activeRoleRef.current;
+      if (active && active.role === 'Housing coordinator' && auth.currentUser) {
+        lastLocalPushAtRef.current = Date.now();
+        setCloudSync((c) => ({ ...c, syncing: true, error: null }));
+        try {
+          await pushFullStateToFirestore(merged, actorName, true);
+          lastLocalPushAtRef.current = Date.now();
+          setCloudSync({
+            active: true,
+            syncing: false,
+            lastSyncedAt: new Date().toISOString(),
+            error: null,
+          });
+        } catch (err) {
+          setCloudSync((c) => ({
+            ...c,
+            syncing: false,
+            error: err instanceof Error ? err.message : String(err),
+          }));
+        }
+      }
+    },
+    [actorName, applyExternalState]
+  );
+
+  const restoreBundledBackup = useCallback(async () => {
+    const res = await fetchBundledBackupState();
+    if (!res) return false;
+    await importBackupData(res.state, 'Novak House Dec 14 backup');
+    return true;
+  }, [importBackupData]);
+
+  const exportBackupJson = useCallback(() => {
+    return exportAppStateBackup(stateRef.current, actorName);
+  }, [actorName]);
+
   const updateAccount = useCallback(
     (id: number, patch: { role?: AccountRole; houseNumber?: number | null; ownHouse?: number | null; status?: 'active' | 'disabled' }) => {
       mutate((prev) => ({
@@ -1515,6 +2403,7 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
       let createdResidents = 0;
       mutate((prev) => {
         let nid = prev.nextId;
+        let nextClientNum = getNextClientNumber(prev.residents, prev.formerResidents);
         const existingRes = [...prev.residents];
         const resByName = new Map(existingRes.map((r) => [r.displayName.trim().toLowerCase(), r]));
         const newResidents: Resident[] = [];
@@ -1531,6 +2420,7 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
             if (!matched && input.createMissingResidents) {
               matched = {
                 id: nid++,
+                clientNumber: nextClientNum++,
                 displayName: r.label.trim(),
                 pronoun: r.house === 4 || r.house === 7 ? 'she' : 'they',
                 houseNumber: r.house,
@@ -1605,7 +2495,25 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
       let addedFormer = 0;
       mutate((prev) => {
         let nid = prev.nextId;
-        const activeNames = new Set(prev.residents.map((r) => r.displayName.trim().toLowerCase()));
+        let nextNum = getNextClientNumber(prev.residents, prev.formerResidents);
+        const usedNums = new Set(prev.residents.map((r) => r.clientNumber).filter((n) => n > 0));
+        const allocNum = (preferred?: number | null): number => {
+          if (preferred && preferred > 0 && !usedNums.has(preferred)) {
+            usedNums.add(preferred);
+            if (preferred >= nextNum) nextNum = preferred + 1;
+            return preferred;
+          }
+          while (usedNums.has(nextNum)) nextNum++;
+          usedNums.add(nextNum);
+          return nextNum++;
+        };
+
+        const existingByNameStatus = new Set(
+          prev.residents.map((r) => `${r.displayName.trim().toLowerCase()}::${r.houseNumber}::${r.status}`)
+        );
+        const activeNames = new Set(
+          prev.residents.filter((r) => r.status === 'active').map((r) => r.displayName.trim().toLowerCase())
+        );
         const formerNames = new Set(prev.formerResidents.map((f) => f.name.trim().toLowerCase()));
         const newResidents: Resident[] = [];
         const newFormer: FormerResident[] = [];
@@ -1613,12 +2521,16 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
         for (const e of entries) {
           const norm = e.name.trim().toLowerCase();
           if (!norm || norm === 'open' || norm === 'open bed') continue;
+          const exactKey = `${norm}::${e.houseNumber}::${e.status}`;
+          const hasNum = typeof e.clientNumber === 'number' && e.clientNumber > 0 && usedNums.has(e.clientNumber);
+
           if (e.status === 'active') {
-            if (activeNames.has(norm)) continue;
+            if (hasNum || activeNames.has(norm)) continue;
             activeNames.add(norm);
             addedActive++;
             newResidents.push({
               id: nid++,
+              clientNumber: allocNum(e.clientNumber),
               displayName: e.name.trim(),
               pronoun: e.houseNumber === 4 || e.houseNumber === 7 ? 'she' : 'they',
               houseNumber: e.houseNumber,
@@ -1630,27 +2542,54 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
               createdAt: new Date().toISOString(),
             });
           } else {
-            if (formerNames.has(norm)) continue;
-            formerNames.add(norm);
-            addedFormer++;
-            newFormer.push({
-              id: nid++,
-              residentId: null,
-              name: e.name.trim(),
-              houseNumber: e.houseNumber,
-              moveInDate: e.moveInDate || todayIso(),
-              moveOutDate: e.moveOutDate || todayIso(),
-              owedAtMoveOutCents: null,
-              paidSinceCents: 0,
-              stillOwesCents: null,
-              ban: 'no',
-              banReason: '',
-              needsReview: false,
-              removed: false,
-              notes: e.notes,
-              payments: [],
-              createdAt: new Date().toISOString(),
-            });
+            let linkedResId: number | null = null;
+            let assignedNum = e.clientNumber ?? null;
+            if (!hasNum && !existingByNameStatus.has(exactKey)) {
+              existingByNameStatus.add(exactKey);
+              const masterNum = allocNum(e.clientNumber);
+              assignedNum = masterNum;
+              const masterResId = nid++;
+              linkedResId = masterResId;
+              newResidents.push({
+                id: masterResId,
+                clientNumber: masterNum,
+                displayName: e.name.trim(),
+                pronoun: e.houseNumber === 4 || e.houseNumber === 7 ? 'she' : 'they',
+                houseNumber: e.houseNumber,
+                weeklyRentCents: e.weeklyRentCents,
+                moveInDate: e.moveInDate || todayIso(),
+                status: 'moved_out',
+                claimCode: '',
+                notes: e.notes,
+                createdAt: new Date().toISOString(),
+              });
+            }
+            if (!formerNames.has(norm) || (e.clientNumber && !prev.formerResidents.some((f) => f.clientNumber === e.clientNumber))) {
+              formerNames.add(norm);
+              addedFormer++;
+              const owedCents = e.owedCents ?? e.stillOwesCents ?? null;
+              const stillCents = e.stillOwesCents ?? owedCents;
+              newFormer.push({
+                id: nid++,
+                residentId: linkedResId,
+                clientNumber: assignedNum,
+                name: e.name.trim(),
+                houseNumber: e.houseNumber,
+                moveInDate: e.moveInDate || todayIso(),
+                moveOutDate: e.moveOutDate || todayIso(),
+                owedAtMoveOutCents: owedCents,
+                paidSinceCents:
+                  owedCents !== null && stillCents !== null ? Math.max(0, owedCents - stillCents) : 0,
+                stillOwesCents: stillCents,
+                ban: e.ban === 'yes' ? 'yes' : 'no',
+                banReason: e.banReason || '',
+                needsReview: false,
+                removed: false,
+                notes: e.notes,
+                payments: [],
+                createdAt: new Date().toISOString(),
+              });
+            }
           }
         }
 
@@ -1743,18 +2682,27 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
     state,
     currentUser,
     access,
+    cloudSync,
     pendingInviteCode,
     pendingNextPath,
     setPendingInvite,
     clearPendingInvite,
+    accountPolicy,
     signIn,
     signInDemo,
     signInWithGoogleAccount,
+    joinStaffWithHouseKey,
+    claimResidentWithGoogle,
     signUp,
     requestPasswordReset,
     resetPasswordWithToken,
     signOut,
     resetDemoData,
+    updateHouseKey,
+    rotateHouseKey,
+    importBackupData,
+    restoreBundledBackup,
+    exportBackupJson,
     dismissNotice,
     createResident,
     updateResident,
@@ -1805,6 +2753,8 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
     removeScholarshipApp,
     saveScholarshipSource,
     toggleRetireSource,
+    createStaffAccount,
+    updateAccountPolicy,
     updateAccount,
     generateResetLink,
   };

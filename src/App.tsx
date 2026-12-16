@@ -1,6 +1,7 @@
 import React, { useEffect } from 'react';
 import { AppShell } from './components/AppShell';
 import { LoginView, ResetPasswordView } from './components/AuthView';
+import { ErrorBoundary } from './components/ErrorBoundary';
 import { safeNextPath } from './lib/format';
 import { matchRoute, navigate, useHashLocation } from './lib/router';
 import { StoreProvider, useStore } from './lib/store';
@@ -128,8 +129,10 @@ function RouterRoot() {
 
 export default function App() {
   return (
-    <StoreProvider>
-      <RouterRoot />
-    </StoreProvider>
+    <ErrorBoundary>
+      <StoreProvider>
+        <RouterRoot />
+      </StoreProvider>
+    </ErrorBoundary>
   );
 }
